@@ -1,0 +1,15 @@
+# Konfigurasi lokal
+.env
+.env.*
+!.env.example
+
+# Berkas sistem operasi
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+node_modules/
+.local/
+coverage/
+.rupture/
+*.log

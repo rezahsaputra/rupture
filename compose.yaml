@@ -1,0 +1,70 @@
+x-worker: &worker
+  image: rupture:local
+  platform: linux/amd64
+  entrypoint: ["bun", "/app/src/worker.ts"]
+  network_mode: none
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777
+    - /home/bun:uid=1000,gid=1000
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 160
+  mem_limit: 1g
+  init: true
+  healthcheck:
+    test: ["CMD-SHELL", "test -S $$SLOT_DIR/.rupture-worker.sock"]
+    interval: 1s
+    timeout: 3s
+    retries: 30
+services:
+  worker1:
+    <<: *worker
+    environment: { SLOT_DIR: /slots/1 }
+    volumes: [slot1:/slots/1]
+  worker2:
+    <<: *worker
+    environment: { SLOT_DIR: /slots/2 }
+    volumes: [slot2:/slots/2]
+  worker3:
+    <<: *worker
+    environment: { SLOT_DIR: /slots/3 }
+    volumes: [slot3:/slots/3]
+  rupture:
+    image: rupture:local
+    build: .
+    platform: linux/amd64
+    init: true
+    stdin_open: true
+    tty: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      worker1: {condition: service_healthy}
+      worker2: {condition: service_healthy}
+      worker3: {condition: service_healthy}
+    environment:
+      - TERM=xterm-256color
+      - COLORTERM=truecolor
+      - RUPTURE_ROOT=/workspace
+      - RUPTURE_HOME=/home/bun/.rupture
+      - RUPTURE_WORKSPACE_ID=${RUPTURE_PROJECT:-${PWD}}
+      - RUPTURE_MODEL
+      - RUPTURE_BASE_URL
+      - RUPTURE_API_KEY
+      - OPENAI_API_KEY
+      - ANTHROPIC_API_KEY
+    volumes:
+      - type: bind
+        source: ${RUPTURE_PROJECT:-.}
+        target: /workspace
+      - type: bind
+        source: ${RUPTURE_DATA:-~/.rupture}
+        target: /home/bun/.rupture
+      - slot1:/slots/1
+      - slot2:/slots/2
+      - slot3:/slots/3
+volumes:
+  slot1:
+  slot2:
+  slot3:

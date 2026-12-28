@@ -1,0 +1,160 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+	mkdtemp,
+	mkdir,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Sessions, instructions } from "../src/session";
+
+const roots: string[] = [];
+async function setup() {
+	const home = await mkdtemp(path.join(os.tmpdir(), "rupture-session-"));
+	roots.push(home);
+	return { home, sessions: new Sessions(home, "workspace-a") };
+}
+afterEach(async () => {
+	await Promise.all(
+		roots.splice(0).map((r) => rm(r, { recursive: true, force: true })),
+	);
+});
+
+describe("Sessions", () => {
+	test("creates, appends, loads, orders, branches, and exports sessions", async () => {
+		const { home, sessions } = await setup();
+		const first = sessions.create();
+		sessions.append(first, { role: "user", text: "hello" });
+		const second = sessions.create();
+		sessions.append(second, { role: "assistant", text: "done" });
+		expect(sessions.list()[0]).toBe(second);
+		expect(sessions.load(first)).toEqual([{ role: "user", text: "hello" }]);
+		const branch = sessions.branch(first);
+		expect(branch).not.toBe(first);
+		expect(sessions.load(branch)).toEqual(sessions.load(first));
+		const exported = sessions.exportTo(first);
+		expect(path.dirname(exported)).toBe(path.join(home, "exports"));
+		expect(JSON.parse(await readFile(exported, "utf8"))).toEqual(
+			sessions.load(first),
+		);
+	});
+
+	test("rejects invalid ids and throws for corruption before the final interrupted line", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		expect(() => sessions.load("../escape")).toThrow("Invalid session id");
+		sessions.append(id, { ok: true });
+		const file = path.join(sessions["dir"], id);
+		await writeFile(file, '{"ok":true}\n{broken');
+		expect(sessions.load(id)).toEqual([{ ok: true }]);
+		await writeFile(file, '{bad}\n{"ok":true}\n');
+		expect(() => sessions.load(id)).toThrow("Corrupt session record");
+	});
+
+	test("truncates an interrupted tail before appending a new event", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		await sessions.append(id, { a: 1 });
+		await writeFile(path.join(sessions["dir"], id), '{"a":1}\n{"partial":');
+		sessions.append(id, { a: 2 });
+		expect(sessions.load(id)).toEqual([{ a: 1 }, { a: 2 }]);
+	});
+
+	test("keeps a complete final JSON record even without a trailing newline", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		await writeFile(path.join(sessions["dir"], id), '{"complete":true}');
+		expect(sessions.load(id)).toEqual([{ complete: true }]);
+		sessions.append(id, { next: true });
+		expect(sessions.load(id)).toEqual([{ complete: true }, { next: true }]);
+	});
+
+	test("redacts secret fields, common credential forms, and known environment values", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		process.env.RUPTURE_TEST_API_KEY = "known-secret-value";
+		try {
+			sessions.append(id, {
+				password: "raw",
+				line: "Bearer abcdefghijklmnop",
+				github: "ghp_abcdefghijklmnopqrstuvwxyz123456",
+				known: "known-secret-value",
+				config: "api_key=abcdefghijklmno",
+				message: { raw: "tokens=123, input_tokens=456", token_count: 123 },
+			});
+		} finally {
+			delete process.env.RUPTURE_TEST_API_KEY;
+		}
+		const data = JSON.stringify(sessions.load(id));
+		expect(data).not.toContain("known-secret-value");
+		expect(data).not.toContain("ghp_");
+		expect(data).not.toContain("abcdefghijklmnop");
+		expect(data).not.toContain("abcdefghijklmno");
+		expect(data).toContain("[REDACTED]");
+		expect(data).toContain('"tokens=123, input_tokens=456"');
+		expect(data).toContain('"token_count":123');
+	});
+
+	test("separates workspaces by hashed id and refuses symlink session files", async () => {
+		const { home } = await setup();
+		const a = new Sessions(home, "a");
+		const b = new Sessions(home, "b");
+		const id = a.create();
+		expect(b.list()).toEqual([]);
+		const target = path.join(home, "other");
+		await writeFile(target, "");
+		await rm(path.join(a["dir"], id));
+		await symlink(target, path.join(a["dir"], id));
+		expect(() => a.load(id)).toThrow("Invalid session file");
+	});
+});
+
+describe("instructions", () => {
+	test("reads AGENTS.md and a concise skill index without following symlinks", async () => {
+		const root = await mkdtemp(path.join(os.tmpdir(), "rupture-instructions-"));
+		roots.push(root);
+		await writeFile(path.join(root, "AGENTS.md"), "# Rules\nBe clear.");
+		const skills = path.join(root, ".agents", "skills");
+		await mkdir(path.join(skills, "alpha"), { recursive: true });
+		await writeFile(
+			path.join(skills, "alpha", "SKILL.md"),
+			"---\nname: alpha\ndescription: A short skill summary.\n---\nLong instructions are not indexed.",
+		);
+		const external = await mkdtemp(
+			path.join(os.tmpdir(), "rupture-external-skill-"),
+		);
+		roots.push(external);
+		await mkdir(path.join(external, "linked"));
+		await writeFile(
+			path.join(external, "linked", "SKILL.md"),
+			"description: external",
+		);
+		await symlink(path.join(external, "linked"), path.join(skills, "linked"));
+		const result = instructions(root);
+		expect(result).toContain("Be clear.");
+		expect(result).toContain("alpha: A short skill summary.");
+		expect(result).not.toContain("Long instructions");
+		expect(result).not.toContain("external");
+	});
+
+	test("does not follow a symlinked .agents parent", async () => {
+		const root = await mkdtemp(
+			path.join(os.tmpdir(), "rupture-instructions-parent-"),
+		);
+		roots.push(root);
+		const external = await mkdtemp(
+			path.join(os.tmpdir(), "rupture-instructions-outside-"),
+		);
+		roots.push(external);
+		await mkdir(path.join(external, "skills", "outside"), { recursive: true });
+		await writeFile(
+			path.join(external, "skills", "outside", "SKILL.md"),
+			"description: should not appear",
+		);
+		await symlink(external, path.join(root, ".agents"));
+		expect(instructions(root)).not.toContain("outside");
+	});
+});

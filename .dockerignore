@@ -1,0 +1,8 @@
+*
+!src/
+!core/
+!tests/
+!bun.lock
+!tsconfig.json
+!package.json
+!biome.json

@@ -1,0 +1,279 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+	appendFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import path from "node:path";
+
+const SESSION_ID =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_INSTRUCTIONS = 48_000;
+const tokenPatterns: RegExp[] = [
+	/\bBearer\s+[A-Za-z0-9._~+/-]{8,}={0,2}\b/gi,
+	/\b(?:sk-(?:live|test|proj)-|sk_live_|sk_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9_./+=-]{8,}\b/g,
+	/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+	/\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password)\s*[:=]\s*["']?([A-Za-z0-9_./+=-]{8,})["']?/gi,
+];
+const sensitiveKey =
+	/(?:secret|token|api[_-]?key|credential|password|private[_-]?key|authorization)/i;
+
+function safeRead(file: string): string | undefined {
+	try {
+		const stat = lstatSync(file);
+		if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+		return readFileSync(file, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+function redactText(value: string, knownSecrets: string[]): string {
+	let result = value;
+	for (const secret of knownSecrets)
+		result = result.split(secret).join("[REDACTED]");
+	for (const pattern of tokenPatterns) {
+		pattern.lastIndex = 0;
+		result = result.replace(pattern, (match) => {
+			const eq = match.search(/[:=]/);
+			if (
+				eq >= 0 &&
+				/(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password)/i.test(
+					match.slice(0, eq),
+				)
+			)
+				return `${match.slice(0, eq + 1)}[REDACTED]`;
+			return "[REDACTED]";
+		});
+	}
+	return result;
+}
+
+function redact(value: unknown, knownSecrets: string[]): unknown {
+	if (typeof value === "string") return redactText(value, knownSecrets);
+	if (Array.isArray(value))
+		return value.map((entry) => redact(entry, knownSecrets));
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value)) {
+			out[key] =
+				sensitiveKey.test(key) && typeof entry === "string"
+					? "[REDACTED]"
+					: redact(entry, knownSecrets);
+		}
+		return out;
+	}
+	return value;
+}
+
+function environmentSecrets(): string[] {
+	return Object.entries(process.env)
+		.filter(
+			([key, value]) =>
+				sensitiveKey.test(key) &&
+				typeof value === "string" &&
+				value.length >= 4,
+		)
+		.map(([, value]) => value as string)
+		.sort((a, b) => b.length - a.length);
+}
+
+export class Sessions {
+	private readonly dir: string;
+	private readonly exportsDir: string;
+	constructor(home: string, workspaceId: string) {
+		const homePath = path.resolve(home);
+		const workspaceHash = createHash("sha256")
+			.update(workspaceId)
+			.digest("hex");
+		this.dir = path.join(homePath, "sessions", workspaceHash);
+		this.exportsDir = path.join(homePath, "exports");
+		mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+		mkdirSync(this.exportsDir, { recursive: true, mode: 0o700 });
+	}
+
+	create(): string {
+		const id = randomUUID();
+		writeFileSync(this.sessionPath(id), "", { flag: "wx", mode: 0o600 });
+		this.touch(id);
+		return id;
+	}
+
+	private touch(id: string) {
+		writeFileSync(path.join(this.dir, ".latest"), id, { mode: 0o600 });
+	}
+
+	list(): string[] {
+		const latest = safeRead(path.join(this.dir, ".latest"));
+		return readdirSync(this.dir, { withFileTypes: true })
+			.filter(
+				(entry) =>
+					entry.isFile() &&
+					!entry.isSymbolicLink() &&
+					SESSION_ID.test(entry.name),
+			)
+			.map((entry) => ({
+				id: entry.name,
+				modified: statSync(path.join(this.dir, entry.name)).mtimeMs,
+			}))
+			.sort(
+				(a, b) =>
+					b.modified - a.modified ||
+					Number(b.id === latest) - Number(a.id === latest) ||
+					b.id.localeCompare(a.id),
+			)
+			.map(({ id }) => id);
+	}
+
+	append(id: string, event: Record<string, unknown>): void {
+		const file = this.sessionPath(id);
+		if (!event || typeof event !== "object" || Array.isArray(event))
+			throw new Error("Session event must be an object");
+		const redacted = redact(event, environmentSecrets());
+		const line = JSON.stringify(redacted);
+		if (typeof line !== "string")
+			throw new Error("Session event is not serializable");
+		const raw = readFileSync(file, "utf8");
+		const records = raw.split("\n");
+		if (raw.endsWith("\n")) records.pop();
+		const nonempty = records.filter((record) => record.length > 0);
+		let repairAt: number | undefined;
+		for (let i = 0; i < nonempty.length; i++) {
+			try {
+				JSON.parse(nonempty[i]!);
+			} catch (error) {
+				if (raw.endsWith("\n") || i !== nonempty.length - 1)
+					throw new Error("Corrupt session record before final tail", {
+						cause: error,
+					});
+				const bad = nonempty[i]!;
+				const offset = raw.lastIndexOf(bad);
+				repairAt = offset < 0 ? 0 : offset;
+			}
+		}
+		if (repairAt !== undefined)
+			writeFileSync(file, raw.slice(0, repairAt), { flag: "w", mode: 0o600 });
+		const current = repairAt === undefined ? raw : raw.slice(0, repairAt);
+		const needsSeparator = current.length > 0 && !current.endsWith("\n");
+		appendFileSync(file, `${needsSeparator ? "\n" : ""}${line}\n`, {
+			mode: 0o600,
+		});
+		this.touch(id);
+	}
+
+	load(id: string): any[] {
+		const raw = readFileSync(this.sessionPath(id), "utf8");
+		const lines = raw.split("\n");
+		const hasInterruptedTail = !raw.endsWith("\n");
+		const events: any[] = [];
+		let tail: string | undefined;
+		if (hasInterruptedTail) {
+			tail = lines.pop();
+		}
+		for (const line of lines) {
+			if (!line) continue;
+			try {
+				events.push(JSON.parse(line));
+			} catch (error) {
+				throw new Error("Corrupt session record before interrupted tail", {
+					cause: error,
+				});
+			}
+		}
+		if (tail) {
+			try {
+				events.push(JSON.parse(tail));
+			} catch {
+				/* A malformed unterminated final record is an interrupted append. */
+			}
+		}
+		return events;
+	}
+
+	branch(id: string): string {
+		const events = this.load(id);
+		const branchId = this.create();
+		const content = events.map((event) => JSON.stringify(event)).join("\n");
+		if (content)
+			writeFileSync(this.sessionPath(branchId), `${content}\n`, {
+				mode: 0o600,
+			});
+		return branchId;
+	}
+
+	exportTo(id: string): string {
+		const target = path.join(this.exportsDir, `${id}.json`);
+		writeFileSync(target, `${JSON.stringify(this.load(id), null, 2)}\n`, {
+			flag: "w",
+			mode: 0o600,
+		});
+		return target;
+	}
+
+	private sessionPath(id: string): string {
+		if (!SESSION_ID.test(id)) throw new Error("Invalid session id");
+		const file = path.join(this.dir, id);
+		try {
+			const stat = lstatSync(file);
+			if (!stat.isFile() || stat.isSymbolicLink())
+				throw new Error("Invalid session file");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			if (id && existsSync(file)) throw new Error("Invalid session file");
+		}
+		return file;
+	}
+}
+
+export function instructions(root: string): string {
+	const rootPath = path.resolve(root);
+	const chunks: string[] = [];
+	const agentFile = path.join(rootPath, "AGENTS.md");
+	const agents = safeRead(agentFile);
+	if (agents) chunks.push(`## AGENTS.md\n${agents.slice(0, 24_000)}`);
+
+	const agentsDir = path.join(rootPath, ".agents");
+	try {
+		const parentStat = lstatSync(agentsDir);
+		if (!parentStat.isDirectory() || parentStat.isSymbolicLink())
+			return chunks.join("\n\n").slice(0, MAX_INSTRUCTIONS);
+	} catch {
+		return chunks.join("\n\n").slice(0, MAX_INSTRUCTIONS);
+	}
+	const skillsDir = path.join(agentsDir, "skills");
+	try {
+		if (!lstatSync(skillsDir).isDirectory())
+			return chunks.join("\n\n").slice(0, MAX_INSTRUCTIONS);
+	} catch {
+		return chunks.join("\n\n").slice(0, MAX_INSTRUCTIONS);
+	}
+	const skills: string[] = [];
+	for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+		if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+		const skillFile = path.join(skillsDir, entry.name, "SKILL.md");
+		const body = safeRead(skillFile);
+		if (!body) continue;
+		let description = "";
+		const frontMatter = body.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+		const fromFront = frontMatter?.[1]
+			?.match(/^description:\s*(.+)$/m)?.[1]
+			?.trim();
+		if (fromFront) description = fromFront.replace(/^['"]|['"]$/g, "");
+		else
+			description =
+				body
+					.split(/\r?\n/)
+					.map((line) => line.trim())
+					.find((line) => line && !line.startsWith("#") && line !== "---") ??
+				"";
+		skills.push(`- ${entry.name}${description ? `: ${description}` : ""}`);
+	}
+	if (skills.length)
+		chunks.push(`## Available skills\n${skills.sort().join("\n")}`);
+	return chunks.join("\n\n").slice(0, MAX_INSTRUCTIONS);
+}

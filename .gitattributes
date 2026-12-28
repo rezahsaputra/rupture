@@ -1,0 +1,7 @@
+* text=auto
+*.blood text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+bun.lock text eol=lf

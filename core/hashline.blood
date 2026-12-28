@@ -30,6 +30,12 @@ test "hashline empty content deletes range" {
     assert patch(text, snapshot, 2, 2, line_hash("two"), line_hash("two"), "") == .Some("one\nthree\n")
 }
 
+test "preserve final blank lines and delete the only line" {
+    let text = "one\n\n"
+    assert patch(text, anchor(text), 1, 1, line_hash("one"), line_hash("one"), "two") == .Some("two\n\n")
+    assert patch("one\n", anchor("one\n"), 1, 1, line_hash("one"), line_hash("one"), "") == .Some("")
+}
+
 /// Produce a stable rolling hash over UTF-8 bytes, rendered in decimal.
 pub fn line_hash(text: str) -> str {
     let hash = hash_text(text)
@@ -99,6 +105,6 @@ pub fn patch(text: str, snapshot: str, start: u64, end: u64, hash: str, end_hash
         if i > 0 { out.push(newline) }
         out.push(result_lines[i])
     }
-    if trailing && !out.ends_with(newline) { out.push(newline) }
+    if trailing && !result_lines.is_empty() { out.push(newline) }
     .Some(out)
 }
