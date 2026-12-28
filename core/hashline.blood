@@ -1,0 +1,104 @@
+namespace rupture
+
+test "hashline anchors stable Unicode lines" {
+    let text = "café\n東京\nlast"
+    let snapshot = anchor(text)
+    assert snapshot.starts_with("snapshot=")
+    assert snapshot.contains("1#")
+    assert snapshot.contains("2#")
+    assert snapshot.contains("3#")
+    assert patch(text, snapshot, 2, 2, line_hash("東京"), line_hash("東京"), "大阪") == .Some("café\n大阪\nlast")
+}
+
+test "hashline replaces multiple lines and keeps CRLF" {
+    let text = "one\r\ntwo\r\nthree\r\n"
+    let snapshot = anchor(text)
+    assert patch(text, snapshot, 2, 3, line_hash("two"), line_hash("three"), "middle") == .Some("one\r\nmiddle\r\n")
+}
+
+test "hashline rejects stale snapshots and endpoint hashes" {
+    let text = "one\ntwo\nthree"
+    let snapshot = anchor(text)
+    assert patch("one\nchanged\nthree", snapshot, 2, 2, line_hash("two"), line_hash("two"), "x") == .None
+    assert patch(text, snapshot, 1, 2, "bad", line_hash("two"), "x") == .None
+    assert patch(text, snapshot, 3, 2, line_hash("three"), line_hash("two"), "x") == .None
+}
+
+test "hashline empty content deletes range" {
+    let text = "one\ntwo\nthree\n"
+    let snapshot = anchor(text)
+    assert patch(text, snapshot, 2, 2, line_hash("two"), line_hash("two"), "") == .Some("one\nthree\n")
+}
+
+/// Produce a stable rolling hash over UTF-8 bytes, rendered in decimal.
+pub fn line_hash(text: str) -> str {
+    let hash = hash_text(text)
+    let out = ""
+    out.push_u64(hash)
+    out
+}
+
+fn hash_text(text: str) -> u64 {
+    let hash: u64 = 0
+    for i in 0..text.len() {
+        hash = (hash * 31 + text.byte(i).to_u64()) % 4294967291
+    }
+    hash
+}
+
+fn lines(text: str) -> Vec<str> {
+    let out = Vec.new()
+    if text.is_empty() { return out }
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i + 1 == parts.len() && part.is_empty() && text.ends_with("\n") { continue }
+        let line = if part.ends_with("\r") { part[..part.len() - 1].clone() } else { part.clone() }
+        out.push(line)
+    }
+    out
+}
+
+/// Return the versioned snapshot header and one numbered hash record per line.
+pub fn anchor(text: str) -> str {
+    let out = "snapshot="
+    out.push_u64(hash_text(text))
+    out.push("\n")
+    let items = lines(text)
+    for i in 0..items.len() {
+        let line = items[i]
+        out.push_u64(i + 1)
+        out.push("#")
+        out.push(line_hash(line))
+        out.push("|")
+        out.push(line)
+        if i + 1 < items.len() { out.push("\n") }
+    }
+    out
+}
+
+/// Replace a verified 1-based inclusive line range. Returns None for stale inputs.
+pub fn patch(text: str, snapshot: str, start: u64, end: u64, hash: str, end_hash: str, content: str) -> Option<str> {
+    let expected = "snapshot="
+    expected.push_u64(hash_text(text))
+    let header_line = expected.clone()
+    header_line.push("\n")
+    if snapshot != expected && snapshot != header_line && snapshot != anchor(text) { return .None }
+    let original = lines(text)
+    if start == 0 || end < start || end > original.len() { return .None }
+    if line_hash(original[start - 1]) != hash || line_hash(original[end - 1]) != end_hash { return .None }
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let trailing = text.ends_with("\n")
+    let replacement = lines(content)
+    let result_lines = Vec.new()
+    for i in 0..start - 1 { result_lines.push(original[i].clone()) }
+    for i in 0..replacement.len() { result_lines.push(replacement[i].clone()) }
+    for i in end..original.len() { result_lines.push(original[i].clone()) }
+    let out = ""
+    for i in 0..result_lines.len() {
+        if i > 0 { out.push(newline) }
+        out.push(result_lines[i])
+    }
+    if trailing && !out.ends_with(newline) { out.push(newline) }
+    .Some(out)
+}

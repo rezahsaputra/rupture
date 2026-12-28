@@ -1,0 +1,122 @@
+namespace rupture
+
+@derive(std.Json)
+struct Request {
+    v: u64, id: u64, session: str, agent: str, role: str, event: str,
+    text: str = "", name: str = "", count: u64 = 0, limit: u64 = 0,
+    snapshot: str = "", start: u64 = 0, end: u64 = 0,
+    hash: str = "", endHash: str = "", content: str = "",
+}
+
+@derive(std.Json)
+struct Reply {
+    v: u64 = 1, id: u64, session: str, agent: str, event: str, text: str,
+}
+
+struct State {
+    history: Vec<str> = [], pending: u64 = 0, active: u64 = 0,
+    turns: u64 = 0, running: bool = false,
+}
+
+fn permit(role: str, name: str) -> str {
+    if role != "main" && role != "worker" && role != "explorer" && role != "reviewer" { return "deny" }
+    match name {
+        "read" | "grep" | "glob" | "git" => "allow",
+        "edit" | "write" | "bash" => if role == "main" { "ask" } else if role == "worker" { "allow" } else { "deny" },
+        "mcp" | "merge" => if role == "main" { "ask" } else { "deny" },
+        "lsp" | "ask" | "task" | "wait" | "todo" => if role == "main" { "allow" } else { "deny" },
+        _ => "deny",
+    }
+}
+
+fn step(mut s: State, r: Request) -> str {
+    if r.v != 1 { return "!Unknown protocol version" }
+    match r.event {
+        "permit" => permit(r.role, r.name),
+        "acquire" => {
+            if r.role != "main" || s.active >= 3 { return "deny" }
+            s.active += 1
+            "allow"
+        },
+        "release" => {
+            if s.active > 0 { s.active -= 1 }
+            "ok"
+        },
+        "anchor" => anchor(r.text),
+        "patch" => {
+            let .Some(next) = patch(r.text, r.snapshot, r.start, r.end, r.hash, r.endHash, r.content) else { return "!Stale or invalid edit. Read the file again." }
+            "=$next"
+        },
+        "context" => std.json.encode(s.history),
+        "restore" => { s.history.push(r.text.clone()); "ok" },
+        "compact" => {
+            if s.pending != 0 { return "!Pending tool calls" }
+            s.history.clear()
+            s.history.push(r.text.clone())
+            "ok"
+        },
+        "budget" => if r.limit > 0 && r.count >= r.limit * 4 / 5 && s.pending == 0 { "compact" } else { "ok" },
+        "user" => {
+            if s.running { return "!Already running" }
+            s.history.push(r.text.clone())
+            s.running = true
+            s.turns = 0
+            "model"
+        },
+        "assistant" => {
+            if !s.running || s.pending != 0 { return "!Unexpected assistant message" }
+            s.history.push(r.text.clone())
+            s.turns += 1
+            s.pending = r.count
+            if s.pending == 0 { s.running = false; return "done" }
+            "tool"
+        },
+        "result" => {
+            if s.pending == 0 { return "!Unexpected tool result" }
+            s.history.push(r.text.clone())
+            s.pending -= 1
+            if s.pending > 0 { return "tool" }
+            if s.turns >= 40 { s.running = false; return "limit" }
+            "model"
+        },
+        "cancel" => { s.pending = 0; s.running = false; "ok" },
+        _ => "!Unknown event",
+    }
+}
+
+fn handle(mut s: State, line: std.bytes.Bytes) -> str fails { std.json.Bad, std.Malformed } {
+    let r = std.json.decode<Request>(line.to_str()?)?
+    let out = step(mut s, r)
+    let bad = out.starts_with("!")
+    let text = if r.event == "patch" && !bad { out[1..out.len()].clone() } else { out.clone() }
+    std.json.encode(Reply { id: r.id, session: r.session.clone(), agent: r.agent.clone(), event: if bad { "error" } else { "reply" }, text: move text })
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state = State {}
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return }
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let response = handle(mut state, line) ?? "{}"
+                std.sys.Stdio.write_out("$response\n")?
+                line.clear()
+            } else {
+                if line.len() >= 16777216 { return }
+                line.push_byte(byte)
+            }
+        }
+    }
+}
+
+test "deny by default, no worker recursion" {
+    assert permit("worker", "task") == "deny"
+    assert permit("worker", "edit") == "allow"
+    assert permit("reviewer", "write") == "deny"
+    assert permit("main", "merge") == "ask"
+    assert permit("main", "unsafe") == "deny"
+}
+
