@@ -26,3 +26,18 @@ test('worker cannot start child or external tools, only edit in slot',async()=>{
  for(const name of ['bash','write','edit'])expect(await core.send('permit',{name})).toBe('allow')
  }finally{core.close()}
 })
+test("Blood rejects invalid turn order and enforces budget and cancellation",async()=>{
+ const core=new Core('test','main')
+ try{
+  await expect(core.send("result",{text:"unrequested"})).rejects.toThrow("Unexpected")
+  await core.send("user",{text:"hello"})
+  await expect(core.send("user",{text:"overlap"})).rejects.toThrow("Already")
+  expect(await core.send("assistant",{count:2})).toBe("tool")
+  expect(await core.send("budget",{count:81,limit:100})).toBe("ok")
+  expect(await core.send("result")).toBe("tool")
+  expect(await core.send("result")).toBe("model")
+  expect(await core.send("budget",{count:80,limit:100})).toBe("compact")
+  await core.send("cancel")
+  expect(await core.send("user",{text:"hello"})).toBe("model")
+ }finally{core.close()}
+})
