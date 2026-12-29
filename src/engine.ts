@@ -1,3 +1,4 @@
+import { planStatus } from "./subscription";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { Core, type Role } from "./core";
@@ -63,7 +64,7 @@ const allTools = [
 	),
 ];
 const help =
-	"/new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /agents · /diff · /mcp [server] · /lsp [action path line column] · /settings · /help · /quit";
+	"/login · /auth · /logout · /new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /agents · /diff · /mcp [server] · /lsp [action path line column] · /settings · /help · /quit";
 type Job = {
 	id: string;
 	slot: string;
@@ -91,6 +92,9 @@ export class Engine {
 	private io: Integrations;
 	private abort = new AbortController();
 	private busy = false;
+	get isBusy() {
+		return this.busy;
+	}
 	private cost = 0;
 	private tokens = 0;
 	private sequence = 0;
@@ -474,6 +478,18 @@ export class Engine {
 	private async command(input: string) {
 		const [key, arg, path, line, column] = input.trim().split(/\s+/);
 		switch (key) {
+			case "/auth": {
+				const status = await planStatus();
+				return this.ui.log(
+					"ChatGPT · " +
+						[status.state, status.label].filter(Boolean).join(" · ") +
+						" · Use /login or run rupture login in PowerShell. Claude subscriptions use the official Claude Code CLI via rupture claude.",
+				);
+			}
+			case "/logout":
+				return this.ui.log(
+					"Run rupture logout in PowerShell to disconnect this installation from ChatGPT.",
+				);
 			case "/new":
 				return this.open();
 			case "/sessions":

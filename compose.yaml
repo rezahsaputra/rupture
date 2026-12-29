@@ -30,6 +30,23 @@ services:
     <<: *worker
     environment: { SLOT_DIR: /slots/3 }
     volumes: [slot3:/slots/3]
+  account:
+    image: rupture:local
+    platform: linux/amd64
+    entrypoint: ["bun", "/app/src/broker.ts"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - account-store:/home/bun/.rupture-auth
+      - account-link:/run/rupture
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/rupture/account.sock"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
   rupture:
     image: rupture:local
     build: .
@@ -40,12 +57,14 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     depends_on:
+      account: {condition: service_healthy}
       worker1: {condition: service_healthy}
       worker2: {condition: service_healthy}
       worker3: {condition: service_healthy}
     environment:
       - TERM=xterm-256color
       - COLORTERM=truecolor
+      - RUPTURE_ACCOUNT_SOCKET=/run/rupture/account.sock
       - RUPTURE_ROOT=/workspace
       - RUPTURE_HOME=/home/bun/.rupture
       - RUPTURE_WORKSPACE_ID=${RUPTURE_PROJECT:-${PWD}}
@@ -61,10 +80,15 @@ services:
       - type: bind
         source: ${RUPTURE_DATA:-~/.rupture}
         target: /home/bun/.rupture
+      - account-link:/run/rupture:ro
       - slot1:/slots/1
       - slot2:/slots/2
       - slot3:/slots/3
 volumes:
+  account-store:
+    external: true
+    name: rupture-chatgpt-v1
+  account-link:
   slot1:
   slot2:
   slot3:

@@ -1,3 +1,4 @@
+import { planStream, type PlanRequest } from "./subscription";
 import type {
 	Api,
 	AssistantMessage,
@@ -124,6 +125,28 @@ function safeHttpError(status: number): Error {
 }
 
 export class Provider {
+	constructor(
+		private readonly planModels: string[] = [],
+		private readonly planFetch?: typeof fetch,
+	) {}
+	chatGPT(
+		r: PlanRequest,
+		key: string,
+		signal: AbortSignal,
+		delta: (text: string) => void,
+	) {
+		return this.streamPi(
+			"openai",
+			r.id,
+			r.system,
+			r.messages,
+			r.tools,
+			key,
+			signal,
+			delta,
+			true,
+		);
+	}
 	models(): string[] {
 		const models = DEFAULT_MODELS.filter((qualified) => {
 			const slash = qualified.indexOf("/");
@@ -134,12 +157,19 @@ export class Provider {
 				),
 			);
 		});
+		models.unshift(...this.planModels.map((id) => "chatgpt/" + id));
 		models.push("mock/local");
 		if (process.env.RUPTURE_BASE_URL) models.push("compatible/local");
 		return models;
 	}
 
 	limit(model: string): number {
+		if (model.startsWith("chatgpt/"))
+			model =
+				"openai/" +
+				(model === "chatgpt/auto"
+					? (this.planModels[0] ?? "auto")
+					: model.slice(8));
 		const slash = model.indexOf("/");
 		if (slash > 0) {
 			const entry = modelCatalog.getModel(
@@ -165,6 +195,12 @@ export class Provider {
 		onDelta: (s: string) => void,
 	): Promise<StreamResult> {
 		if (signal.aborted) throw new Error("Request aborted");
+		if (model.startsWith("chatgpt/"))
+			return planStream(
+				{ id: model.slice(8), system, messages, tools },
+				signal,
+				onDelta,
+			);
 		if (model === "mock/local")
 			return this.mockStream(messages, signal, onDelta);
 
@@ -296,17 +332,21 @@ export class Provider {
 		apiKey: string,
 		signal: AbortSignal,
 		onDelta: (s: string) => void,
+		subscription = false,
 	): Promise<StreamResult> {
 		const anthropic = provider === "anthropic";
 		const catalogModel = modelCatalog.getModel(provider, id);
-		const baseUrl = anthropic
-			? (process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com")
-			: (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1");
+		const baseUrl = subscription
+			? "https://api.openai.com/v1"
+			: anthropic
+				? (process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com")
+				: (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1");
 		const useLocalCompat = anthropic
 			? Boolean(process.env.ANTHROPIC_BASE_URL)
 			: Boolean(process.env.OPENAI_BASE_URL);
-		const api =
-			useLocalCompat && !anthropic
+		const api = subscription
+			? "openai-responses"
+			: useLocalCompat && !anthropic
 				? "openai-completions"
 				: (catalogModel?.api ??
 					(anthropic ? "anthropic-messages" : "openai-completions"));
@@ -332,6 +372,7 @@ export class Provider {
 		};
 		const stream = streamPiSimple(model, context, {
 			apiKey,
+			fetch: subscription ? this.planFetch : undefined,
 			signal,
 			maxRetries: 0,
 		});

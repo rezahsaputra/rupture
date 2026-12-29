@@ -374,6 +374,12 @@ export async function startUI(
 	const commands = [
 		{ label: "Show help", run: () => actions.submit("/help") },
 		{ label: "Choose model", run: () => cycleModel() },
+		{ label: "Continue with ChatGPT", run: () => actions.submit("/login") },
+		{ label: "Account status", run: () => actions.submit("/auth") },
+		{
+			label: "Sign in to Claude Code",
+			run: () => actions.submit("/login claude"),
+		},
 		{ label: "Show agents", run: () => actions.submit("/agents") },
 		{ label: "Show diff", run: () => actions.submit("/diff") },
 		{ label: "Cancel current run", run: () => actions.cancel() },
@@ -613,7 +619,7 @@ export async function startUI(
 			const tokenCount = Number.isFinite(tokens)
 				? Math.max(0, Math.floor(tokens)).toLocaleString()
 				: "—";
-			sessionText.content = `${safeSession || "Session"}\n${tokenCount} tokens\n${formatCost(cost)}`;
+			sessionText.content = `${safeSession || "Session"}\n${tokenCount} tokens\n${model.startsWith("chatgpt/") ? "ChatGPT plan" : formatCost(cost)}`;
 		},
 		ask(question: string, confirm: boolean): Promise<string> {
 			if (currentAsk) finishAsk(currentAsk.confirm ? "no" : "cancelled");

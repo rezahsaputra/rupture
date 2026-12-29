@@ -1,8 +1,9 @@
-import { readFileSync, existsSync, lstatSync } from "node:fs";
+import { readFileSync, existsSync, lstatSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, basename } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { planStatus, defaultPlanModel } from "./subscription";
 import { Engine } from "./engine";
 import { Core } from "./core";
 import { Provider } from "./provider";
@@ -49,7 +50,7 @@ function config(path: string) {
 	}
 }
 const usage =
-	"rupture [--resume] [--model provider/id] [--print] [prompt] | doctor";
+	"rupture [--resume] [--model provider/id] [--print] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
 async function main() {
 	const { values, positionals } = parseArgs({
 		args: process.argv.slice(2),
@@ -58,6 +59,7 @@ async function main() {
 			help: { type: "boolean", short: "h" },
 			model: { type: "string" },
 			resume: { type: "boolean" },
+			session: { type: "string" },
 			print: { type: "boolean", short: "p" },
 		},
 	});
@@ -86,18 +88,33 @@ async function main() {
 			...local.lsp,
 		},
 	};
+	const account = await planStatus();
+	const connected =
+		account.state !== "signed-out" && account.state !== "unavailable";
+	if (
+		account.state === "unavailable" &&
+		!values.model &&
+		!process.env.RUPTURE_MODEL &&
+		!local.model &&
+		!global.model
+	)
+		throw Error(
+			"Account service unavailable. Check rupture login status or select --model explicitly.",
+		);
 	const model =
 		values.model ||
 		process.env.RUPTURE_MODEL ||
 		local.model ||
 		global.model ||
-		(process.env.OPENAI_API_KEY
-			? "openai/gpt-5.4-mini"
-			: process.env.ANTHROPIC_API_KEY
-				? "anthropic/claude-haiku-4-5"
-				: process.env.RUPTURE_BASE_URL
-					? "compatible/local"
-					: "mock/local");
+		(connected
+			? defaultPlanModel
+			: process.env.OPENAI_API_KEY
+				? "openai/gpt-5.4-mini"
+				: process.env.ANTHROPIC_API_KEY
+					? "anthropic/claude-haiku-4-5"
+					: process.env.RUPTURE_BASE_URL
+						? "compatible/local"
+						: "mock/local");
 	const prompt = positionals.join(" ");
 	if (prompt === "doctor") {
 		const c = new Core("doctor", "main");
@@ -122,6 +139,7 @@ async function main() {
 				console.log(name, Bun.which(name) ?? "missing");
 				if (!Bun.which(name)) process.exitCode = 1;
 			}
+			console.log("ChatGPT plan", account.state);
 			console.log(
 				"Workspace",
 				workspace,
@@ -147,11 +165,15 @@ async function main() {
 		}
 		return;
 	}
-	const resume = values.resume
-		? new Sessions(home, workspace).list()[0]
-		: undefined;
+	const resume =
+		values.session ??
+		(values.resume ? new Sessions(home, workspace).list()[0] : undefined);
 	if (values.resume && !resume) throw Error("No sessions to resume");
-	const provider = new Provider();
+	const plans =
+		connected && model.startsWith("chatgpt/")
+			? await planStatus(true)
+			: account;
+	const provider = new Provider(plans.models);
 	const headless =
 		values.print || !process.stdin.isTTY || !process.stdout.isTTY;
 	if (headless && !prompt) throw Error(usage);
@@ -170,6 +192,40 @@ async function main() {
 	};
 	const submit = (text: string) => {
 		if (!opened || closing) return;
+		if (
+			text === "/login" ||
+			text === "/login chatgpt" ||
+			text === "/login claude"
+		) {
+			if (!process.env.RUPTURE_ACCOUNT_SOCKET) {
+				ui.log("Run rupture login in PowerShell.");
+				return;
+			}
+			if (engine.isBusy) {
+				ui.status("Cancel the current turn before login");
+				return;
+			}
+			// Other terminals may update the latest session while the browser is open.
+			const instance = process.env.RUPTURE_INSTANCE;
+			if (
+				text !== "/login claude" &&
+				instance &&
+				/^rupture-[a-f0-9]{12}$/.test(instance)
+			) {
+				try {
+					writeFileSync(join(home, ".login-" + instance), engine.id, {
+						flag: "wx",
+						mode: 0o600,
+					});
+				} catch {
+					ui.status("Cannot save session. Run rupture login in PowerShell.");
+					return;
+				}
+			}
+			process.exitCode = text === "/login claude" ? 43 : 42;
+			void quit();
+			return;
+		}
 		if (text === "/quit" || text === "/exit") {
 			void quit();
 			return;
@@ -219,7 +275,7 @@ async function main() {
 			process.once("SIGTERM", () => void quit());
 			if (model === "mock/local")
 				ui.log(
-					"**Offline demo** · Type `demo` to read README.md. Use /model to switch providers.",
+					"**Offline demo** · Type `demo` to read README.md, /login for ChatGPT or /model to switch providers.",
 				);
 			if (prompt) submit(prompt);
 		}

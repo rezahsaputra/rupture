@@ -23,12 +23,43 @@ Set-Location C:\proyek\aplikasi
 & $rupture --resume
 ```
 
+## Login tanpa API key
+
+Jika launcher sudah ada di PATH Windows, jalankan perintah berikut dari repo tujuan. Dari folder instalasi, kamu juga bisa mengganti `rupture` dengan `.\rupture.ps1`.
+
+```powershell
+rupture login
+rupture login status
+rupture --model chatgpt/auto
+```
+
+### ChatGPT di Rupture
+
+Login membuka browser untuk [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart). Pilih akun Plus atau Pro yang memenuhi syarat dan izinkan Rupture menggunakan paket ChatGPT. Docker Desktop harus aktif dan port lokal `127.0.0.1:1455` harus tersedia selama login. Jika browser tidak terbuka, gunakan tautan di terminal dalam tiga menit. Rupture punya sesi sendiri dan tidak membaca kredensial Codex.
+
+- Jalankan `rupture` untuk memakai ChatGPT otomatis setelah login jika belum ada model eksplisit. Jika konfigurasi lama menentukan model lain, gunakan `--model chatgpt/auto` atau ubah `RUPTURE_MODEL`. Model `auto` memilih model pertama yang ditampilkan OpenAI untuk akun tersebut. Gunakan Ctrl+M untuk memilih model tertentu.
+- Di TUI, gunakan `/login` untuk membuka browser dan melanjutkan sesi, lalu `/auth` untuk melihat status. `rupture login --new` mengganti akun aktif setelah otorisasi berhasil. Satu instalasi menyimpan satu akun aktif untuk semua proyek.
+- Pemakaian mengikuti batas dan kredit paket ChatGPT. Permintaan `chatgpt/...` yang gagal tidak diulang dengan API key. `openai/...` tetap memakai API key.
+- `rupture logout` meminta OpenAI mencabut sesi dan menghapus token lokal. Jika pencabutan gagal, putuskan akses Rupture di pengaturan ChatGPT. Perintah `/logout` di TUI menampilkan petunjuk ini.
+
+Token tersimpan di volume Docker `rupture-chatgpt-v1` yang dipasang hanya pada proses akun. Volume tetap ada setelah launcher keluar. Pengendali mengirim permintaan melalui soket lokal. Shell dan server MCP di pengendali juga dapat mengakses soket itu dan memakai kuota akun, sehingga gunakan proyek dan server tepercaya. Worker tidak mendapat volume atau soket akun.
+
+### Claude Code
+
+```powershell
+rupture login claude
+rupture claude
+```
+
+Kedua perintah memerlukan `claude.exe` di PATH Windows. Perintah pertama membuka login resmi Claude Code. Perintah kedua menjalankan Claude Code langsung di folder saat ini dengan sesi dan izinnya sendiri, di luar sandbox Docker Rupture. Gunakan `claude auth logout` untuk keluar dari Claude Code. [Ketentuan Anthropic](https://code.claude.com/docs/en/legal-and-compliance) membatasi penggunaan kredensial langganan Claude di aplikasi pihak ketiga. Model `anthropic/...` di dalam Rupture memerlukan API key.
+
 ## Model
 
-Simpan kredensial dalam environment pengguna atau file lokal `.env` di sebelah compose.yaml. Untuk mengaktifkan model riil, ganti nilai `mock/local` bila menyalin .env.example. Permintaan model eksternal dapat menimbulkan biaya dan mengirimkan konteks proyek ke provider yang dipilih.
+Untuk provider dengan API key, simpan kredensial dalam environment pengguna atau file lokal `.env` di sebelah compose.yaml. Permintaan model eksternal dapat menimbulkan biaya dan mengirimkan konteks proyek ke provider yang dipilih.
 
 | Model | Konfigurasi |
 |---|---|
+| `chatgpt/auto`, `chatgpt/<id-model>` | `rupture login` dan izin penggunaan paket ChatGPT |
 | `openai/gpt-5.4-mini` | `OPENAI_API_KEY` |
 | `anthropic/claude-haiku-4-5` | `ANTHROPIC_API_KEY` |
 | `compatible/<id-model>` | `RUPTURE_BASE_URL` menuju API yang mendukung streaming Chat Completions dan tool calls. `RUPTURE_API_KEY` opsional |
@@ -88,6 +119,7 @@ Rupture membaca `AGENTS.md` di root serta indeks `.agents/skills/*/SKILL.md`. Ti
 ```powershell
 docker build -t rupture:local .
 docker run --rm --entrypoint sh rupture:local -c 'bun run check && bun run lint && bun test --coverage'
+docker volume create rupture-chatgpt-v1
 docker compose run --rm --entrypoint bun rupture tests/parallel.ts
 docker compose down --volumes
 ```

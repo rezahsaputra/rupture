@@ -14,5 +14,6 @@ COPY src/ ./src/
 COPY tests/ ./tests/
 COPY tsconfig.json ./
 RUN mkdir -p /slots/1 /slots/2 /slots/3 /home/bun/.rupture && chown -R bun:bun /slots /home/bun/.rupture && git config --system --add safe.directory /workspace
+RUN install -d -o bun -g bun -m 0700 /run/rupture /home/bun/.rupture-auth
 USER bun
 ENTRYPOINT ["bun", "/app/src/main.ts"]
