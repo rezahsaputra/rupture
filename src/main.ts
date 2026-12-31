@@ -50,7 +50,7 @@ function config(path: string) {
 	}
 }
 const usage =
-	"rupture [--resume] [--model provider/id] [--print] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
+	"rupture [--resume] [--model provider/id] [--print] [--version] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
 async function main() {
 	const { values, positionals } = parseArgs({
 		args: process.argv.slice(2),
@@ -58,6 +58,7 @@ async function main() {
 		options: {
 			help: { type: "boolean", short: "h" },
 			model: { type: "string" },
+			version: { type: "boolean" },
 			resume: { type: "boolean" },
 			session: { type: "string" },
 			print: { type: "boolean", short: "p" },
@@ -65,6 +66,20 @@ async function main() {
 	});
 	if (values.help) {
 		console.log(usage);
+		return;
+	}
+	if (values.version) {
+		let version = "0.0.0-dev";
+		try {
+			const pkg = JSON.parse(
+				readFileSync(join(import.meta.dir, "..", "package.json"), "utf8"),
+			);
+			if (typeof pkg.version === "string" && pkg.version)
+				version = pkg.version;
+		} catch {
+			// package.json missing or unreadable: keep the development fallback.
+		}
+		console.log(`rupture ${version} · Bun ${Bun.version}`);
 		return;
 	}
 	const root = resolve(process.env.RUPTURE_ROOT || process.cwd());

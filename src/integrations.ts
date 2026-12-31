@@ -356,20 +356,27 @@ export class Integrations {
 		return json(result);
 	}
 
+	/** Post-write diagnostics hook. The write already succeeded, so this never
+	 * throws: a path the hook will not serve (or cannot read) is skipped
+	 * silently. LSP requests themselves still validate through safePath. */
 	async changed(input: string): Promise<void> {
-		const path = await this.safePath(input);
-		const uri = pathToUri(path);
-		const text = await readFile(path, "utf8");
-		for (const session of this.lspSessions.values()) {
-			if (!session.docs.has(uri)) continue;
-			session.docs.set(uri, text);
-			const version = (session.versions.get(uri) ?? 1) + 1;
-			session.versions.set(uri, version);
-			this.bumpDiagnostics(session, uri);
-			await this.notify(session, "textDocument/didChange", {
-				textDocument: { uri, version },
-				contentChanges: [{ text }],
-			});
+		try {
+			const path = await this.safePath(input);
+			const uri = pathToUri(path);
+			const text = await readFile(path, "utf8");
+			for (const session of this.lspSessions.values()) {
+				if (!session.docs.has(uri)) continue;
+				session.docs.set(uri, text);
+				const version = (session.versions.get(uri) ?? 1) + 1;
+				session.versions.set(uri, version);
+				this.bumpDiagnostics(session, uri);
+				await this.notify(session, "textDocument/didChange", {
+					textDocument: { uri, version },
+					contentChanges: [{ text }],
+				});
+			}
+		} catch {
+			/* Diagnostics are advisory; never convert a completed write into an error. */
 		}
 	}
 

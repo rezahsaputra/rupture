@@ -158,6 +158,57 @@ describe("Rupture terminal UI", () => {
 		}
 	});
 });
+test("over-cap input submits truncated text with a visible notice", async () => {
+	const r = await createTestRenderer({ width: 110, height: 30 });
+	const submitted: string[] = [];
+	const ui = await startUI(
+		{ submit: (s) => submitted.push(s), cancel() {}, exit() {}, models: [] },
+		r.renderer,
+	);
+	try {
+		await r.mockInput.pasteBracketedText("a".repeat(120005));
+		r.mockInput.pressEnter();
+		await r.renderOnce();
+		expect(submitted).toHaveLength(1);
+		expect(submitted[0]).toBe("a".repeat(120000));
+		expect(r.captureCharFrame()).toContain("input truncated to 120000 chars");
+		ui.log("b".repeat(12345));
+		await r.renderOnce();
+		expect(r.captureCharFrame()).toContain(
+			"log entry truncated to 12000 chars",
+		);
+	} finally {
+		ui.close();
+		r.renderer.destroy();
+	}
+});
+
+test("slash autocomplete hints matches and Tab completes a unique command", async () => {
+	const r = await createTestRenderer({ width: 110, height: 30 });
+	const submitted: string[] = [];
+	const ui = await startUI(
+		{ submit: (s) => submitted.push(s), cancel() {}, exit() {}, models: [] },
+		r.renderer,
+	);
+	try {
+		await r.mockInput.typeText("/se");
+		await r.renderOnce();
+		const hint = r.captureCharFrame();
+		expect(hint).toContain("/sessions");
+		expect(hint).toContain("/settings");
+		for (let i = 0; i < 3; i++) r.mockInput.pressBackspace();
+		await r.mockInput.typeText("/com");
+		r.mockInput.pressTab();
+		await r.renderOnce();
+		expect(r.captureCharFrame()).toContain("/compact");
+		r.mockInput.pressEnter();
+		expect(submitted).toEqual(["/compact"]);
+	} finally {
+		ui.close();
+		r.renderer.destroy();
+	}
+});
+
 test("prompt recall and clearing on session change", async () => {
 	const r = await createTestRenderer({ width: 110, height: 30 });
 	const submitted: string[] = [];

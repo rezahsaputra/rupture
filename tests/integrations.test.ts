@@ -201,6 +201,29 @@ describe("Integrations", () => {
 		}
 	});
 
+	test("post-write hook skips paths it will not serve instead of erroring", async () => {
+		const root = await mkdtemp(join(tmpdir(), "rupture-hook-"));
+		await mkdir(join(root, ".config"), { recursive: true });
+		await writeFile(join(root, ".config", "app.json"), "{}\n");
+		const integrations = new Integrations(root, {}, async () => true);
+		try {
+			// A successful write to an allowed-but-unserved path must not error.
+			await integrations.changed(join(".config", "app.json"));
+			await integrations.changed("missing.ts");
+			await integrations.changed(join("..", "outside.ts"));
+			// Explicit LSP requests keep validating the path.
+			await expect(
+				integrations.lsp(
+					{ action: "hover", path: ".config/app.json" },
+					new AbortController().signal,
+				),
+			).rejects.toThrow("Sensitive workspace path");
+		} finally {
+			await integrations.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("starts the real Blood LSP on Linux", async () => {
 		if (process.platform !== "linux") return;
 		const blood = "/opt/blood/blood";

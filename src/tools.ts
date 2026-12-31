@@ -6,7 +6,9 @@ import { createTwoFilesPatch } from "diff";
 
 const MAX_OUTPUT = 1024 * 1024;
 const MAX_FILE = 4 * 1024 * 1024;
+const MAX_RANGED_FILE = 64 * 1024 * 1024;
 const MAX_TIME = 30_000;
+const MAX_BASH_SECONDS = 300;
 const denySegment =
 	/^(?:\.git|\.env(?:\..*)?|.*(?:secret|credential|private[_-]?key|id_rsa).*|.*\.(?:pem|p12|pfx|key))$/i;
 
@@ -26,6 +28,18 @@ function limit(text: string): string {
 	return Buffer.byteLength(text, "utf8") > MAX_OUTPUT
 		? `${Buffer.from(text).subarray(0, MAX_OUTPUT).toString("utf8")}\n[output truncated]`
 		: text;
+}
+function posInt(value: unknown, name: string): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (!Number.isSafeInteger(value) || (value as number) < 1)
+		throw new Error(`${name} must be a positive integer`);
+	return value as number;
+}
+function anchorRows(anchored: string): { header: string; records: string[] } {
+	const rows = anchored.split("\n");
+	const records = rows.slice(1);
+	if (records.length && records[records.length - 1] === "") records.pop();
+	return { header: rows[0], records };
 }
 
 export class Tools {
@@ -133,11 +147,34 @@ export class Tools {
 			return (await fs.readdir(file, { withFileTypes: true }))
 				.map((e) => `${e.isDirectory() ? "dir " : "file"} ${e.name}`)
 				.join("\n");
-		if (!stat.isFile() || stat.size > MAX_FILE)
-			throw new Error("File is too large or not a regular file");
+		const offset = posInt(args.offset, "offset");
+		const count = posInt(args.limit, "limit");
+		const ranged = offset !== undefined || count !== undefined;
+		if (!stat.isFile() || stat.size > (ranged ? MAX_RANGED_FILE : MAX_FILE))
+			throw new Error(
+				ranged
+					? "File is too large or not a regular file"
+					: "File is too large or not a regular file; retry with offset/limit if it is a large regular file",
+			);
 		if (signal.aborted) throw new Error("Operation cancelled");
 		const text = await fs.readFile(file, "utf8");
-		return limit(await this.editing("anchor", text, {}));
+		const anchored = await this.editing("anchor", text, {});
+		if (!ranged) return limit(anchored);
+		const { header, records } = anchorRows(anchored);
+		const total = records.length;
+		const start = offset ?? 1;
+		if (start > total)
+			throw new Error(
+				`offset ${start} is past the end of the file (${total} lines)`,
+			);
+		const end = Math.min(
+			total,
+			count === undefined ? total : start + count - 1,
+		);
+		const body = records.slice(start - 1, end).join("\n");
+		if (Buffer.byteLength(body, "utf8") > MAX_FILE)
+			throw new Error("Requested range exceeds 4 MiB; request fewer lines");
+		return limit(`${header}\n[lines ${start}-${end} of ${total}]\n${body}`);
 	}
 
 	private async write(
@@ -230,7 +267,26 @@ export class Tools {
 			);
 		await this.atomicWrite(file, next);
 		await this.changed(relative);
-		return `Edited ${relative}`;
+		const summary = `Edited ${relative}`;
+		try {
+			const { header, records } = anchorRows(
+				await this.editing("anchor", next, {}),
+			);
+			const replaced =
+				args.content === ""
+					? 0
+					: (args.content as string).replace(/\r?\n$/, "").split("\n").length;
+			const at = Number(args.start) || 1;
+			const fresh = records.slice(
+				Math.max(1, at - 2) - 1,
+				Math.min(records.length, at + replaced + 1),
+			);
+			return fresh.length
+				? limit(`${summary}\n${header}\n${fresh.join("\n")}`)
+				: summary;
+		} catch {
+			return summary;
+		}
 	}
 
 	private async atomicWrite(file: string, content: string): Promise<void> {
@@ -516,6 +572,9 @@ export class Tools {
 	): Promise<string> {
 		if (typeof args.command !== "string" || !args.command.trim())
 			throw new Error("command is required");
+		const seconds = posInt(args.timeout, "timeout") ?? MAX_TIME / 1000;
+		if (seconds > MAX_BASH_SECONDS)
+			throw new Error(`timeout must be at most ${MAX_BASH_SECONDS} seconds`);
 		if (!(await this.approve(`Run in workspace: ${args.command}`)))
 			throw new Error("Command was not approved");
 		if (signal.aborted) throw new Error("Operation cancelled");
@@ -524,7 +583,7 @@ export class Tools {
 			process.platform === "win32"
 				? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", args.command]
 				: ["-c", args.command];
-		return this.runProcess(shell, argv, this.root, signal);
+		return this.runProcess(shell, argv, this.root, signal, seconds * 1000);
 	}
 }
 
@@ -535,10 +594,15 @@ export const fileTools: {
 }[] = [
 	{
 		name: "read",
-		description: "Read a UTF-8 file or list a workspace directory.",
+		description:
+			"Read a UTF-8 file or list a workspace directory. For large files pass offset (1-based first line) and/or limit (number of lines) to read a slice: line numbers and hashes are identical to a full read, and the result reports the returned range plus the file's total line count. Use slices when a full read fails as too large or truncates.",
 		parameters: {
 			type: "object",
-			properties: { path: { type: "string" } },
+			properties: {
+				path: { type: "string" },
+				offset: { type: "integer" },
+				limit: { type: "integer" },
+			},
 			required: ["path"],
 			additionalProperties: false,
 		},
@@ -556,7 +620,7 @@ export const fileTools: {
 	{
 		name: "edit",
 		description:
-			"Apply an anchored line edit after approval. snapshot is opaque; hash and endHash identify the first and last anchor lines.",
+			"Apply an anchored line edit after approval. snapshot is opaque; hash and endHash identify the first and last anchor lines. On success it returns a fresh snapshot header and re-anchored lines around the edited region, so follow-up edits to the same file need no re-read.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -614,10 +678,14 @@ export const fileTools: {
 	},
 	{
 		name: "bash",
-		description: "Run an approved command in the workspace.",
+		description:
+			"Run an approved command in the workspace. Optional timeout in seconds (default 30, max 300) for commands that need longer than 30 s.",
 		parameters: {
 			type: "object",
-			properties: { command: { type: "string" } },
+			properties: {
+				command: { type: "string" },
+				timeout: { type: "integer" },
+			},
 			required: ["command"],
 			additionalProperties: false,
 		},

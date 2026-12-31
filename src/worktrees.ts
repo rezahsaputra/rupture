@@ -9,7 +9,8 @@ import {
 	rm,
 	writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const execFileAsync = promisify(execFile);
 const META_DIR = ".rupture-control";
@@ -70,6 +71,10 @@ function snapshotExcluded(path: string): boolean {
 
 function same(a: Buffer | null, b: Buffer | null): boolean {
 	return a === null ? b === null : b !== null && a.equals(b);
+}
+
+function reason(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
 }
 
 async function readRegular(path: string): Promise<Buffer | null> {
@@ -137,11 +142,16 @@ export class Worktree {
 	private readonly root: string;
 	private readonly slot: string;
 	private readonly work: string;
+	private readonly home: string;
+	private skipped: string[] = [];
 	private baseline?: Snapshot;
 
-	constructor(root: string, slot: string) {
+	constructor(root: string, slot: string, home?: string) {
 		this.root = resolve(root);
 		this.slot = resolve(slot);
+		this.home = resolve(
+			home ?? process.env.RUPTURE_HOME ?? join(homedir(), ".rupture"),
+		);
 		this.work = join(this.slot, "work");
 		if (
 			this.root === this.slot ||
@@ -154,13 +164,17 @@ export class Worktree {
 		}
 	}
 
-	async prepare(): Promise<void> {
+	get warnings(): readonly string[] {
+		return this.skipped;
+	}
+
+	async prepare(): Promise<string[]> {
 		if (this.baseline) throw new Error("Worktree is already prepared");
 		const out = await execFileAsync(
 			"git",
 			[
 				"-c",
-				"safe.directory=" + this.root,
+				`safe.directory=${this.root}`,
 				"-c",
 				"core.quotepath=false",
 				"-c",
@@ -194,11 +208,26 @@ export class Worktree {
 			selected.add(path);
 		}
 		const base: Snapshot = new Map();
+		const skipped: string[] = [];
 		for (const path of selected) {
 			await checkParents(this.root, path);
-			const data = await readRegular(join(this.root, ...path.split("/")));
-			if (data !== null) base.set(path, data);
+			const full = join(this.root, ...path.split("/"));
+			let info: import("node:fs").Stats;
+			try {
+				info = await lstat(full);
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw e;
+			}
+			if (info.isSymbolicLink() || !info.isFile()) {
+				// Symlinks, submodules, and other non-regular entries are not
+				// snapshotted; the worker simply never sees them.
+				skipped.push(path);
+				continue;
+			}
+			base.set(path, await readFile(full));
 		}
+		this.skipped = skipped;
 		await mkdir(this.slot, { recursive: true });
 		const slotInfo = await lstat(this.slot);
 		if (slotInfo.isSymbolicLink() || !slotInfo.isDirectory())
@@ -277,25 +306,36 @@ export class Worktree {
 			await rm(join(this.slot, META_DIR), { recursive: true, force: true });
 			throw e;
 		}
+		return skipped;
 	}
 
 	async patch(): Promise<string> {
 		const base = this.requireBaseline();
 		const current = await scan(this.work);
 		const files: PatchFile[] = [];
+		const binary: string[] = [];
 		for (const path of [
 			...new Set([...base.keys(), ...current.keys()]),
 		].sort()) {
 			const before = base.get(path) ?? null;
 			const after = current.get(path) ?? null;
-			if (!same(before, after))
+			if (!same(before, after)) {
+				if (before?.includes(0) || after?.includes(0)) binary.push(path);
 				files.push({
 					path,
 					before: before?.toString("base64") ?? null,
 					after: after?.toString("base64") ?? null,
 				});
+			}
 		}
-		return files.length ? encodePatch(files) : "";
+		if (!files.length) return "";
+		const encoded = encodePatch(files);
+		if (binary.length)
+			throw await this.failWithRescue(
+				new Error(`Binary worker output needs manual review: ${binary.join(", ")}`),
+				encoded,
+			);
+		return encoded;
 	}
 
 	async apply(patch: string): Promise<string[]> {
@@ -339,20 +379,55 @@ export class Worktree {
 			updates.set(path, { before, after });
 		}
 		// Validate every target before writing any of them, so a stale file cannot cause a partial apply.
-		for (const [path, op] of updates) {
-			await checkParents(this.root, path);
-			const full = join(this.root, ...path.split("/"));
-			const actual = await readRegular(full);
-			if (!same(actual, op.before))
-				throw new Error(`Stale or changed file: ${path}`);
-		}
-		for (const [path, op] of updates) {
-			const full = join(this.root, ...path.split("/"));
-			if (op.after === null) await rm(full, { force: true });
-			else {
-				await mkdir(dirname(full), { recursive: true });
-				await writeFile(full, op.after);
+		try {
+			for (const [path, op] of updates) {
+				await checkParents(this.root, path);
+				const full = join(this.root, ...path.split("/"));
+				const actual = await readRegular(full);
+				if (!same(actual, op.before))
+					throw new Error(`Stale or changed file: ${path}`);
 			}
+		} catch (e) {
+			throw await this.failWithRescue(e, patch);
+		}
+		const touched: string[] = [];
+		try {
+			for (const [path, op] of updates) {
+				touched.push(path);
+				const full = join(this.root, ...path.split("/"));
+				if (op.after === null) await rm(full, { force: true });
+				else {
+					await mkdir(dirname(full), { recursive: true });
+					await writeFile(full, op.after);
+				}
+			}
+		} catch (e) {
+			// Roll every touched file back to its validated pre-apply content:
+			// restore deletions and modifications, remove created files.
+			const unrestored: string[] = [];
+			for (const path of touched) {
+				const op = updates.get(path);
+				if (!op) continue;
+				const full = join(this.root, ...path.split("/"));
+				try {
+					const current = await readFile(full).catch(() => null);
+					if (same(current, op.before)) continue;
+					if (op.before === null) await rm(full, { force: true });
+					else {
+						await mkdir(dirname(full), { recursive: true });
+						await writeFile(full, op.before);
+					}
+				} catch {
+					unrestored.push(path);
+				}
+			}
+			const state = unrestored.length
+				? `rollback incomplete for ${unrestored.join(", ")}`
+				: "rolled back";
+			throw await this.failWithRescue(
+				new Error(`Apply failed and ${state}: ${reason(e)}`),
+				patch,
+			);
 		}
 		return [...updates]
 			.filter(([, op]) => op.after !== null)
@@ -368,6 +443,27 @@ export class Worktree {
 	private requireBaseline(): Snapshot {
 		if (!this.baseline) throw new Error("Worktree is not prepared");
 		return this.baseline;
+	}
+
+	// A failed merge discards the scratch worktree, so preserve the worker's
+	// full output as a rescue patch and name it in the failure message.
+	private async failWithRescue(e: unknown, patch: string): Promise<Error> {
+		try {
+			const dir = join(this.home, "patches");
+			await mkdir(dir, { recursive: true });
+			const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+			const name = `${stamp}-${basename(this.slot)}`;
+			let file = join(dir, `${name}.patch`);
+			try {
+				await writeFile(file, patch, { flag: "wx" });
+			} catch {
+				file = join(dir, `${name}-${crypto.randomUUID().slice(0, 8)}.patch`);
+				await writeFile(file, patch, { flag: "wx" });
+			}
+			return new Error(`${reason(e)}. Worker output saved to ${file}`);
+		} catch (rescueError) {
+			return new Error(`${reason(e)} (rescue failed: ${reason(rescueError)})`);
+		}
 	}
 
 	private async scratchGit(

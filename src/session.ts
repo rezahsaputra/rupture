@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	readFileSync,
 	readdirSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -14,6 +15,8 @@ import path from "node:path";
 const SESSION_ID =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_INSTRUCTIONS = 48_000;
+const EMPTY_PRUNE_MS = 86_400_000;
+const TITLE_LENGTH = 60;
 const tokenPatterns: RegExp[] = [
 	/\bBearer\s+[A-Za-z0-9._~+/-]{8,}={0,2}\b/gi,
 	/\b(?:sk-(?:live|test|proj)-|sk_live_|sk_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9_./+=-]{8,}\b/g,
@@ -83,9 +86,37 @@ function environmentSecrets(): string[] {
 		.sort((a, b) => b.length - a.length);
 }
 
+function firstUserLine(raw: string): string | undefined {
+	for (const line of raw.split("\n")) {
+		if (!line) continue;
+		let event: any;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		for (const message of [event, event?.message]) {
+			if (
+				!message ||
+				typeof message !== "object" ||
+				message.role !== "user" ||
+				typeof message.text !== "string"
+			)
+				continue;
+			const first = (message.text.split(/\r?\n/, 1)[0] ?? "")
+				.trim()
+				.slice(0, TITLE_LENGTH)
+				.trim();
+			return first || "(untitled)";
+		}
+	}
+	return undefined;
+}
+
 export class Sessions {
 	private readonly dir: string;
 	private readonly exportsDir: string;
+	private readonly tails = new Map<string, { size: number; mtimeMs: number }>();
 	constructor(home: string, workspaceId: string) {
 		const homePath = path.resolve(home);
 		const workspaceHash = createHash("sha256")
@@ -108,26 +139,50 @@ export class Sessions {
 		writeFileSync(path.join(this.dir, ".latest"), id, { mode: 0o600 });
 	}
 
+	/** Resumable session ids, most recently modified first. Sessions without a
+	 * user message (such as the file every launch creates) are excluded. */
 	list(): string[] {
+		return this.entries().map(({ id }) => id);
+	}
+
+	/** Resumable sessions with a derived title: the first user message's first
+	 * line. Same filtering and order as list(). Stale user-less sessions older
+	 * than a day are pruned in passing. */
+	entries(): { id: string; title: string; updated: number }[] {
 		const latest = safeRead(path.join(this.dir, ".latest"));
-		return readdirSync(this.dir, { withFileTypes: true })
-			.filter(
-				(entry) =>
-					entry.isFile() &&
-					!entry.isSymbolicLink() &&
-					SESSION_ID.test(entry.name),
+		const cutoff = Date.now() - EMPTY_PRUNE_MS;
+		const rows: { id: string; title: string; updated: number }[] = [];
+		for (const entry of readdirSync(this.dir, { withFileTypes: true })) {
+			if (
+				!entry.isFile() ||
+				entry.isSymbolicLink() ||
+				!SESSION_ID.test(entry.name)
 			)
-			.map((entry) => ({
-				id: entry.name,
-				modified: statSync(path.join(this.dir, entry.name)).mtimeMs,
-			}))
-			.sort(
-				(a, b) =>
-					b.modified - a.modified ||
-					Number(b.id === latest) - Number(a.id === latest) ||
-					b.id.localeCompare(a.id),
-			)
-			.map(({ id }) => id);
+				continue;
+			const file = path.join(this.dir, entry.name);
+			const raw = safeRead(file);
+			let updated: number;
+			try {
+				updated = statSync(file).mtimeMs;
+			} catch {
+				continue;
+			}
+			const title = raw === undefined ? undefined : firstUserLine(raw);
+			if (title === undefined) {
+				if (raw !== undefined && updated < cutoff) {
+					rmSync(file, { force: true });
+					this.tails.delete(entry.name);
+				}
+				continue;
+			}
+			rows.push({ id: entry.name, title, updated });
+		}
+		return rows.sort(
+			(a, b) =>
+				b.updated - a.updated ||
+				Number(b.id === latest) - Number(a.id === latest) ||
+				b.id.localeCompare(a.id),
+		);
 	}
 
 	append(id: string, event: Record<string, unknown>): void {
@@ -138,31 +193,41 @@ export class Sessions {
 		const line = JSON.stringify(redacted);
 		if (typeof line !== "string")
 			throw new Error("Session event is not serializable");
-		const raw = readFileSync(file, "utf8");
-		const records = raw.split("\n");
-		if (raw.endsWith("\n")) records.pop();
-		const nonempty = records.filter((record) => record.length > 0);
-		let repairAt: number | undefined;
-		for (let i = 0; i < nonempty.length; i++) {
-			try {
-				JSON.parse(nonempty[i]!);
-			} catch (error) {
-				if (raw.endsWith("\n") || i !== nonempty.length - 1)
-					throw new Error("Corrupt session record before final tail", {
-						cause: error,
-					});
-				const bad = nonempty[i]!;
-				const offset = raw.lastIndexOf(bad);
-				repairAt = offset < 0 ? 0 : offset;
+		const tail = this.tails.get(id);
+		const before = statSync(file);
+		if (tail && tail.size === before.size && tail.mtimeMs === before.mtimeMs) {
+			// The file is exactly as our last append left it: a clean "\n" tail.
+			appendFileSync(file, `${line}\n`, { mode: 0o600 });
+		} else {
+			// First open, or changed behind our back: verify and repair the tail.
+			const raw = readFileSync(file, "utf8");
+			const records = raw.split("\n");
+			if (raw.endsWith("\n")) records.pop();
+			const nonempty = records.filter((record) => record.length > 0);
+			let repairAt: number | undefined;
+			for (let i = 0; i < nonempty.length; i++) {
+				try {
+					JSON.parse(nonempty[i]!);
+				} catch (error) {
+					if (raw.endsWith("\n") || i !== nonempty.length - 1)
+						throw new Error("Corrupt session record before final tail", {
+							cause: error,
+						});
+					const bad = nonempty[i]!;
+					const offset = raw.lastIndexOf(bad);
+					repairAt = offset < 0 ? 0 : offset;
+				}
 			}
+			if (repairAt !== undefined)
+				writeFileSync(file, raw.slice(0, repairAt), { flag: "w", mode: 0o600 });
+			const current = repairAt === undefined ? raw : raw.slice(0, repairAt);
+			const needsSeparator = current.length > 0 && !current.endsWith("\n");
+			appendFileSync(file, `${needsSeparator ? "\n" : ""}${line}\n`, {
+				mode: 0o600,
+			});
 		}
-		if (repairAt !== undefined)
-			writeFileSync(file, raw.slice(0, repairAt), { flag: "w", mode: 0o600 });
-		const current = repairAt === undefined ? raw : raw.slice(0, repairAt);
-		const needsSeparator = current.length > 0 && !current.endsWith("\n");
-		appendFileSync(file, `${needsSeparator ? "\n" : ""}${line}\n`, {
-			mode: 0o600,
-		});
+		const after = statSync(file);
+		this.tails.set(id, { size: after.size, mtimeMs: after.mtimeMs });
 		this.touch(id);
 	}
 

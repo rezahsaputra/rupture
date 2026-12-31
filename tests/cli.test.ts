@@ -4,6 +4,16 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
+test("--version prints the version without a device or binary", () => {
+	const result = spawnSync(
+		process.execPath,
+		[join(import.meta.dir, "../src/main.ts"), "--version"],
+		{ encoding: "utf8", timeout: 12000 },
+	);
+	expect(result.status).toBe(0);
+	expect(result.stdout).toMatch(/^rupture \d+\.\d+\.\d+\S* · Bun /);
+}, 15000);
+
 test("headless CLI and doctor work offline", () => {
 	const root = mkdtempSync(join(tmpdir(), "rupture-cli-"));
 	try {

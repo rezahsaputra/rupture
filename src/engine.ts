@@ -92,16 +92,22 @@ export class Engine {
 	private io: Integrations;
 	private abort = new AbortController();
 	private busy = false;
+	private queue: {
+		input: string;
+		resolve: (v: string | undefined) => void;
+		reject: (e: unknown) => void;
+	}[] = [];
 	get isBusy() {
 		return this.busy;
 	}
+	private env = "";
 	private cost = 0;
 	private tokens = 0;
 	private sequence = 0;
 	private system: string;
 	constructor(
 		private root: string,
-		home: string,
+		private home: string,
 		private config: Config,
 		private ui: UI,
 		public model: string,
@@ -136,9 +142,33 @@ export class Engine {
 		const ok = await this.ui.ask(q, true);
 		return ok === "yes" && !this.abort.signal.aborted;
 	};
+	private async environment() {
+		const git = async (...args: string[]) => {
+			try {
+				const p = Bun.spawn(["git", ...args], {
+					cwd: this.root,
+					stdout: "pipe",
+					stderr: "ignore",
+				});
+				const out = await new Response(p.stdout).text();
+				return (await p.exited) === 0 ? out.trim() : "";
+			} catch {
+				return "";
+			}
+		};
+		const branch = await git("rev-parse", "--abbrev-ref", "HEAD");
+		const dirty = branch ? await git("status", "--porcelain") : "";
+		return [
+			"Date: " + new Date().toISOString().slice(0, 10),
+			"Platform: " + process.platform,
+			"Workspace: " + this.root,
+			"Git: " + (branch ? branch + (dirty ? " · dirty" : " · clean") : "none"),
+		].join("\n");
+	}
 	async open(id?: string) {
 		const current = id ?? this.sessions.create();
 		const records = this.sessions.load(current);
+		this.env = await this.environment();
 		const core = new Core(current, "main");
 		this.cost = 0;
 		this.tokens = 0;
@@ -211,11 +241,21 @@ export class Engine {
 	private async compact(a: Agent) {
 		const history = await streamContext(a.core);
 		if (!history.length) return;
+		// Keep the last two user turns verbatim; summarize only what precedes
+		// them. When fewer than two prior turns exist the whole history is
+		// summarized, so compaction always shrinks and cannot loop.
+		let cut = 0;
+		for (let i = history.length - 1, users = 0; i > 0; i--)
+			if (history[i].role === "user" && ++users === 2) {
+				cut = i;
+				break;
+			}
+		const kept = cut > 0 ? history.slice(cut) : [];
 		const result = await this.provider.stream(
 			this.model,
 			"Summarize this coding session for continuation. Include goals, files, decisions, unresolved work and verification. Never run tools.",
 			[
-				...history,
+				...(cut > 0 ? history.slice(0, cut) : history),
 				{ role: "user", text: "Produce a concise handoff summary now." },
 			],
 			[],
@@ -227,10 +267,12 @@ export class Engine {
 			role: "user",
 			text: "Prior session summary:\n" + result.message.text,
 		});
-		this.usage(
-			{ ...result, tokens: Math.ceil(result.message.text.length / 3) },
-			a.role === "main",
-		);
+		let size = result.message.text.length;
+		for (const m of kept) {
+			await this.record(a, "restore", m);
+			size += m.text.length;
+		}
+		this.usage({ ...result, tokens: Math.ceil(size / 3) }, a.role === "main");
 	}
 	private async loop(a: Agent, prompt: string) {
 		const { core, role } = a,
@@ -248,7 +290,7 @@ export class Engine {
 			let emitted = false;
 			const result = await this.provider.stream(
 				this.model,
-				this.system + "\nYour role: " + role,
+				this.system + "\n" + this.env + "\nYour role: " + role,
 				await streamContext(core),
 				tools,
 				signal,
@@ -263,6 +305,10 @@ export class Engine {
 			const { message } = result;
 			last = message.text;
 			if (main && !emitted && last) this.ui.log(last);
+			if (main && result.stopReason === "length")
+				this.ui.log(
+					"**Notice** · Output stopped at the model's token limit and may be incomplete.",
+				);
 			this.usage(result, main);
 			next = await this.record(a, "assistant", message);
 			let size = result.tokens || 0;
@@ -286,7 +332,17 @@ export class Engine {
 							text.slice(0, 500).replaceAll("\n", "\n    ") +
 							(text.length > 500 ? "…" : ""),
 					);
-				if (text.length > 64000) text = text.slice(0, 64000) + "\n[truncated]";
+				if (text.length > 64000) {
+					const line = text.lastIndexOf("\n", 64000);
+					const shown = text.slice(0, line > 0 ? line : 64000);
+					text =
+						shown +
+						"\n[truncated: " +
+						shown.length +
+						" of " +
+						text.length +
+						" chars shown — use read with offset/limit to see more]";
+				}
 				size += Math.ceil(text.length / 3);
 				next = await this.record(a, "result", {
 					role: "tool",
@@ -412,8 +468,9 @@ export class Engine {
 						throw Error(
 							"Isolated worker unavailable. Start with Docker Compose.",
 						);
-					job.tree = new Worktree(this.root, slot);
-					await job.tree.prepare();
+					job.tree = new Worktree(this.root, slot, this.home);
+					for (const w of await job.tree.prepare())
+						this.ui.log("Snapshot skipped non-regular file: " + w);
 					job.prepared = true;
 				}
 				const result = await this.loop(
@@ -493,7 +550,12 @@ export class Engine {
 			case "/new":
 				return this.open();
 			case "/sessions":
-				return this.ui.log(this.sessions.list().join("\n\n"));
+				return this.ui.log(
+					this.sessions
+						.entries()
+						.map((s) => s.id + "\n    " + s.title)
+						.join("\n\n"),
+				);
 			case "/resume": {
 				const id = this.sessions
 					.list()
@@ -575,16 +637,28 @@ export class Engine {
 				return this.ui.log(help);
 		}
 	}
-	async submit(input: string) {
-		if (this.busy) {
-			this.ui.status("Busy · Esc to cancel");
-			return;
-		}
+	async submit(input: string): Promise<string | undefined> {
+		if (this.busy)
+			return new Promise((resolve, reject) => {
+				this.queue.push({ input, resolve, reject });
+				this.ui.status(
+					this.queue.length +
+						" prompt" +
+						(this.queue.length === 1 ? "" : "s") +
+						" queued · Esc to cancel",
+				);
+			});
+		return this.turn(input);
+	}
+	private async turn(input: string): Promise<string | undefined> {
 		this.busy = true;
 		this.abort = new AbortController();
 		this.metrics();
 		try {
-			if (input.startsWith("/")) return await this.command(input);
+			if (input.startsWith("/")) {
+				await this.command(input);
+				return;
+			}
 			this.ui.log("**You** · " + input);
 			const answer = await this.loop(this.main, input);
 			if (this.jobs.length) {
@@ -604,10 +678,14 @@ export class Engine {
 		} finally {
 			this.busy = false;
 			this.metrics();
-			this.ui.status("Ready · " + this.model);
+			const next = this.queue.shift();
+			if (next) this.turn(next.input).then(next.resolve, next.reject);
+			else this.ui.status("Ready · " + this.model);
 		}
 	}
 	cancel() {
+		const canceled = Error("Canceled");
+		for (const q of this.queue.splice(0)) q.reject(canceled);
 		this.abort.abort();
 	}
 	async close() {

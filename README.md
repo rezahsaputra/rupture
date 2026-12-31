@@ -23,6 +23,18 @@ Set-Location C:\proyek\aplikasi
 & $rupture --resume
 ```
 
+### Linux dan macOS
+
+Gunakan `rupture.sh` dengan Bash dan Docker Engine atau Docker Desktop (Linux containers x64). Jalankan `bash rupture.sh`, atau beri izin eksekusi sekali dengan `chmod +x rupture.sh` lalu panggil `./rupture.sh`.
+
+```bash
+bash rupture.sh doctor
+bash rupture.sh --model mock/local --print demo
+bash rupture.sh
+```
+
+Perilaku launcher sama dengan versi PowerShell: build image pada pemakaian pertama, login ChatGPT, dan pembersihan volume worker saat keluar. Perintah `rupture claude` dan `rupture login claude` memerlukan CLI `claude` di PATH. Gunakan `RUPTURE_REBUILD=1 bash rupture.sh` untuk membangun ulang setelah perubahan sumber.
+
 ## Login tanpa API key
 
 Jika launcher sudah ada di PATH Windows, jalankan perintah berikut dari repo tujuan. Dari folder instalasi, kamu juga bisa mengganti `rupture` dengan `.\rupture.ps1`.
@@ -67,6 +79,8 @@ Untuk provider dengan API key, simpan kredensial dalam environment pengguna atau
 
 Gunakan `--model` untuk satu sesi atau `RUPTURE_MODEL` sebagai default. Untuk server lokal di Windows, gunakan alamat yang dapat dijangkau container seperti `http://host.docker.internal:11434/v1`. Untuk endpoint eksternal gunakan HTTPS. OpenAI dan Anthropic memakai Pi AI. Adapter kompatibel membaca SSE langsung. Estimasi biaya bergantung pada metadata katalog dan bisa menunjukkan nol bila tarif tidak tersedia.
 
+Permintaan yang gagal sementara karena HTTP 429, 5xx, atau gangguan jaringan diulang otomatis hingga tiga kali dengan backoff eksponensial dan menghormati `Retry-After`. Setelah ada output parsial, permintaan tidak diulang. Pesan kesalahan menyebut provider, model, dan status HTTP dengan kredensial selalu disensor.
+
 ## TUI dan sesi
 
 | Tombol | Fungsi |
@@ -80,12 +94,14 @@ Gunakan `--model` untuk satu sesi atau `RUPTURE_MODEL` sebagai default. Untuk se
 | Esc, Ctrl+D | Batalkan operasi, keluar |
 
 - `/new`, `/sessions`, `/resume [id]`, `/branch` dan `/export` mengelola sesi. Cabang menyalin riwayat percakapan. File proyek tetap di tempatnya.
-- `/compact` meringkas konteks dengan model aktif. Ringkasan otomatis dipicu pada 80% batas konteks ketika semua hasil tool sudah terkumpul.
+- `/compact` meringkas konteks dengan model aktif. Ringkasan otomatis dipicu pada 80% batas konteks ketika semua hasil tool sudah terkumpul. Dua giliran pengguna terakhir dipertahankan utuh setelah ringkasan.
+- Prompt yang dikirim saat giliran masih berjalan masuk antrean dan dijalankan berurutan. Esc membatalkan giliran beserta antreannya. `/sessions` menampilkan judul yang diambil dari prompt pertama tiap sesi.
 - `/model [provider/id]`, `/agents`, `/diff`, `/settings`, `/help` dan `/quit` tersedia dari editor.
 - `/mcp [server]` menampilkan status atau daftar tool. Coba `/lsp symbols core/main.blood` atau `/lsp hover src/main.ts 1 1`. Nomor baris dan kolom dimulai dari satu.
-- `--print` mencetak jawaban akhir. Permintaan tindakan yang membutuhkan konfirmasi ditolak otomatis di mode tanpa TTY.
+- Ketik `/` untuk melihat perintah yang cocok pada baris status. Tab atau panah kanan melengkapi perintah saat kandidat tinggal satu.
+- `--print` mencetak jawaban akhir. Permintaan tindakan yang membutuhkan konfirmasi ditolak otomatis di mode tanpa TTY. `--version` menampilkan versi Rupture dan Bun.
 
-Riwayat berupa JSONL per proyek di `~/.rupture/sessions`. File ekspor ada di `~/.rupture/exports`. Sesi dapat memuat isi kode, prompt, dan hasil perintah. Perlakukan folder ini sebagai data privat. Sensor kredensial bersifat upaya terbaik.
+Riwayat berupa JSONL per proyek di `~/.rupture/sessions`. File ekspor ada di `~/.rupture/exports`. Sesi dapat memuat isi kode, prompt, dan hasil perintah. Perlakukan folder ini sebagai data privat. Sensor kredensial bersifat upaya terbaik. `--resume` dan `/resume` melewati sesi yang masih kosong, dan sesi kosong yang berumur lebih dari sehari dibersihkan otomatis. Prompt dibatasi 120.000 karakter; pemotongan input atau log diumumkan pada baris status.
 
 ## Konfigurasi integrasi
 
@@ -108,11 +124,13 @@ Rupture membaca `AGENTS.md` di root serta indeks `.agents/skills/*/SKILL.md`. Ti
 
 ## Cara kerja dan izin
 
-- Core Blood menyimpan konteks aktif, memutuskan transisi model dan tool, membatasi satu giliran hingga 40 respons model, memeriksa izin dan menghitung hashline. Proses Bun berkomunikasi melalui JSONL berversi, menjalankan I/O, menangani streaming dan menyimpan event.
+- Core Blood menyimpan konteks aktif, memutuskan transisi model dan tool, membatasi satu giliran hingga 40 respons model, memeriksa izin dan menghitung hashline. Proses Bun berkomunikasi melalui JSONL berversi, menjalankan I/O, menangani streaming dan menyimpan event. Core yang crash dimulai ulang otomatis hingga dua kali per sesi dengan konteks percakapan diputar ulang; giliran yang terputus gagal dengan pesan yang jelas.
+- Prompt sistem menyertakan tanggal, platform, path workspace, dan status Git. Hasil tool yang melebihi 64.000 karakter dipotong pada batas baris dengan penanda eksplisit, dan jawaban yang berhenti karena batas token model diberi pemberitahuan.
 - Agent utama meminta persetujuan sebelum write, edit atau bash. Periksa perintah shell dengan teliti karena perintah yang disetujui dapat mengakses jaringan dan file yang dipasang pada pengendali. Tool file menolak beberapa path sensitif. Pembatasan tool file tidak berlaku untuk shell.
+- Tool `read` menerima `offset` dan `limit` untuk membaca file besar per bagian dengan nomor baris dan hash yang sama persis dengan pembacaan penuh. Tool `edit` mengembalikan anchor segar di sekitar perubahan sehingga edit beruntun tidak memerlukan pembacaan ulang.
 - Explorer dan reviewer hanya bisa membaca. Maksimal tiga subagent aktif dan tidak ada delegasi berantai. Worker memakai Git worktree sementara dari snapshot perubahan lokal, termasuk file untracked yang diizinkan Git. File rahasia yang dikenali, file terabaikan dan node_modules dikecualikan. Worker tidak membawa kredensial model, Docker socket, atau jaringan eksternal. Permintaan model tetap melalui pengendali.
-- Setiap hasil worker ditinjau dalam diff. File yang berubah sejak snapshot ditolak. Penolakan atau konflik membuang salinan sementara saat pekerjaan ditutup. File biner dan symlink tidak didukung untuk penggabungan otomatis. Hasil tidak di-commit atau di-push oleh proses penggabungan.
-- Shell memiliki timeout 30 detik. Tes worker yang memerlukan jaringan atau dependensi yang belum tersedia harus dijalankan dari pengendali dengan persetujuan. Gunakan repositori tepercaya. Blood masih pre-alpha.
+- Setiap hasil worker ditinjau dalam diff. File yang berubah sejak snapshot ditolak. Penolakan oleh pengguna membuang salinan sementara saat pekerjaan ditutup. Penggabungan yang gagal — file biner, file basi, atau kegagalan tulis — menyimpan seluruh output worker sebagai patch di `~/.rupture/patches` dan menampilkan path-nya pada pesan kegagalan. Apply yang gagal di tengah dikembalikan ke isi semula. Snapshot melewati symlink dan submodule dengan peringatan. Hasil tidak di-commit atau di-push oleh proses penggabungan.
+- Shell memiliki timeout bawaan 30 detik yang dapat dinaikkan per perintah hingga 300 detik. Tes worker yang memerlukan jaringan atau dependensi yang belum tersedia harus dijalankan dari pengendali dengan persetujuan. Gunakan repositori tepercaya. Blood masih pre-alpha.
 
 ## Pengembangan dan verifikasi
 
@@ -125,3 +143,9 @@ docker compose down --volumes
 ```
 
 Build juga menjalankan `blood check` dan `blood test`. Tes paralel menggunakan proyek sementara dengan model simulasi. Perintah terakhir menghapus volume worker Compose proyek ini. Launcher PowerShell membuat nama proyek Compose unik dan membersihkan volume worker saat keluar. Gunakan `$env:RUPTURE_REBUILD = "1"` untuk membangun ulang saat menjalankan launcher setelah perubahan sumber.
+
+Dua perintah verifikasi pertama juga berjalan otomatis di GitHub Actions (workflow `CI`) pada setiap push ke `master` dan pull request.
+
+## Lisensi
+
+Rupture dirilis di bawah [lisensi MIT](LICENSE).

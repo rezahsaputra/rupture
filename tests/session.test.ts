@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import {
 	mkdtemp,
 	mkdir,
 	readFile,
 	rm,
 	symlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -29,6 +31,7 @@ describe("Sessions", () => {
 		const first = sessions.create();
 		sessions.append(first, { role: "user", text: "hello" });
 		const second = sessions.create();
+		sessions.append(second, { role: "user", text: "next" });
 		sessions.append(second, { role: "assistant", text: "done" });
 		expect(sessions.list()[0]).toBe(second);
 		expect(sessions.load(first)).toEqual([{ role: "user", text: "hello" }]);
@@ -96,6 +99,70 @@ describe("Sessions", () => {
 		expect(data).toContain("[REDACTED]");
 		expect(data).toContain('"tokens=123, input_tokens=456"');
 		expect(data).toContain('"token_count":123');
+	});
+
+	test("list excludes sessions without a user message, orders by recency, and prunes stale empties", async () => {
+		const { sessions } = await setup();
+		const empty = sessions.create();
+		const older = sessions.create();
+		sessions.append(older, { role: "user", text: "older prompt" });
+		const newer = sessions.create();
+		sessions.append(newer, {
+			type: "user",
+			time: 1,
+			message: { role: "user", text: "newer prompt" },
+		});
+		const assistantOnly = sessions.create();
+		sessions.append(assistantOnly, { role: "assistant", text: "no user yet" });
+		const stale = sessions.create();
+		const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+		await utimes(path.join(sessions["dir"], stale), twoDaysAgo, twoDaysAgo);
+		const past = new Date(Date.now() - 5_000);
+		await utimes(path.join(sessions["dir"], older), past, past);
+		expect(sessions.list()).toEqual([newer, older]);
+		expect(existsSync(path.join(sessions["dir"], stale))).toBe(false);
+		expect(existsSync(path.join(sessions["dir"], empty))).toBe(true);
+	});
+
+	test("entries derives titles from the first user message", async () => {
+		const { sessions } = await setup();
+		const engine = sessions.create();
+		sessions.append(engine, { type: "usage", cost: 0 });
+		sessions.append(engine, {
+			type: "user",
+			time: 1,
+			message: { role: "user", text: "Fix the login bug\nmore detail below" },
+		});
+		const long = sessions.create();
+		sessions.append(long, { role: "user", text: `  ${"x".repeat(90)}` });
+		const entries = sessions.entries();
+		expect(entries.map(({ id }) => id)).toEqual(sessions.list());
+		const first = entries.find(({ id }) => id === engine);
+		expect(first).toMatchObject({ id: engine, title: "Fix the login bug" });
+		expect(typeof first?.updated).toBe("number");
+		expect(entries.find(({ id }) => id === long)?.title).toBe("x".repeat(60));
+	});
+
+	test("many appends stay correct and fast, and torn-tail repair survives a later torn write", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		sessions.append(id, {
+			role: "user",
+			text: "pad",
+			pad: "p".repeat(4_000_000),
+		});
+		const start = Date.now();
+		for (let i = 0; i < 200; i++) sessions.append(id, { i });
+		expect(Date.now() - start).toBeLessThan(2_500);
+		const file = path.join(sessions["dir"], id);
+		const good = await readFile(file, "utf8");
+		await writeFile(file, `${good}{"torn":`);
+		sessions.append(id, { done: true });
+		const events = sessions.load(id);
+		expect(events).toHaveLength(202);
+		expect(events[1]).toEqual({ i: 0 });
+		expect(events[200]).toEqual({ i: 199 });
+		expect(events[201]).toEqual({ done: true });
 	});
 
 	test("separates workspaces by hashed id and refuses symlink session files", async () => {

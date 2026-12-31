@@ -15,14 +15,20 @@ type Fields = {
 	endHash?: string;
 	content?: string;
 };
-export class Core {
-	private child = spawn(
+const boot = () =>
+	spawn(
 		process.env.RUPTURE_CORE || join(import.meta.dir, "../bin/rupture-core"),
 		[],
 		{ stdio: ["pipe", "pipe", "inherit"], env: { PATH: process.env.PATH } },
 	);
+export class Core {
+	private child: ReturnType<typeof boot>;
 	private seq = 0;
 	private failure?: Error;
+	private closed = false;
+	private restarts = 0;
+	private restoring?: Promise<void>;
+	private log: { event: string; text: string }[] = [];
 	private pending = new Map<
 		number,
 		{ resolve: (v: string) => void; reject: (e: Error) => void }
@@ -32,25 +38,46 @@ export class Core {
 		private role: Role,
 		private agent: string = role,
 	) {
+		this.child = this.start();
+	}
+	private start() {
+		const child = boot();
+		const stale = () => child !== this.child;
 		const fail = (e: Error) => {
+			if (stale()) return;
 			this.failure = e;
 			for (const { reject } of this.pending.values()) reject(e);
 			this.pending.clear();
 		};
-		this.child.on("error", fail);
-		this.child.stdin.on("error", fail);
-		this.child.on("close", (code) =>
-			fail(new Error("Blood core stopped (" + code + ")")),
-		);
-		createInterface({ input: this.child.stdout }).on("line", (line) => {
+		child.on("error", fail);
+		child.stdin.on("error", fail);
+		child.on("close", () => {
+			if (stale() || this.closed) return;
+			fail(new Error("Blood core crashed — turn aborted"));
+			if (this.restarts++ >= 2) return;
+			this.failure = undefined;
+			const next = this.start();
+			this.child = next;
+			const gate: Promise<void> = this.replay()
+				.catch((e) => {
+					if (this.child === next)
+						this.failure = e instanceof Error ? e : new Error(String(e));
+				})
+				.finally(() => {
+					if (this.restoring === gate) this.restoring = undefined;
+				});
+			this.restoring = gate;
+		});
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			if (stale()) return;
 			try {
 				const r = JSON.parse(line);
 				const p = this.pending.get(r.id);
 				if (
 					!p ||
 					r.v !== 1 ||
-					r.session !== session ||
-					r.agent !== agent ||
+					r.session !== this.session ||
+					r.agent !== this.agent ||
 					typeof r.text !== "string"
 				)
 					throw new Error("Invalid Blood response");
@@ -62,9 +89,9 @@ export class Core {
 				this.close();
 			}
 		});
+		return child;
 	}
-	send(event: string, fields: Fields = {}): Promise<string> {
-		if (this.failure) return Promise.reject(this.failure);
+	private post(event: string, fields: Fields): Promise<string> {
 		const id = ++this.seq;
 		const {
 			name = "",
@@ -112,7 +139,26 @@ export class Core {
 			this.child.stdin.write(data + "\n");
 		});
 	}
+	// Context-bearing events are kept so a crashed core can be restarted with
+	// its conversation replayed. Turn position, budget accrual, round counts
+	// and subagent slots live only in the Blood core and are not recovered.
+	private async replay() {
+		for (const e of this.log) await this.post(e.event, { text: e.text });
+	}
+	async send(event: string, fields: Fields = {}): Promise<string> {
+		while (this.restoring) await this.restoring;
+		if (this.failure) throw this.failure;
+		const text = await this.post(event, fields);
+		if (event === "compact") this.log = [{ event, text: fields.text ?? "" }];
+		else if (["user", "assistant", "result", "restore"].includes(event))
+			this.log.push({ event: "restore", text: fields.text ?? "" });
+		return text;
+	}
 	close() {
+		this.closed = true;
+		const stopped = new Error("Blood core stopped");
+		for (const { reject } of this.pending.values()) reject(stopped);
+		this.pending.clear();
 		this.child.stdin.end();
 		this.child.kill();
 	}

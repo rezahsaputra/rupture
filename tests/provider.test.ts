@@ -328,4 +328,203 @@ describe("Provider", () => {
 		);
 		expect(echo.message.text).toBe("ping");
 	});
+
+	test("retries a 429 with Retry-After and then succeeds", async () => {
+		let hits = 0;
+		server(() => {
+			hits++;
+			if (hits === 1)
+				return new Response("busy", {
+					status: 429,
+					headers: { "retry-after": "0" },
+				});
+			return new Response(
+				'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		const result = await new Provider([], undefined, { baseDelayMs: 5 }).stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(hits).toBe(2);
+		expect(result.message.text).toBe("ok");
+		expect(result.stopReason).toBe("stop");
+	});
+
+	test("retries two 500s and then succeeds", async () => {
+		let hits = 0;
+		server(() => {
+			hits++;
+			if (hits < 3) return new Response("flaky", { status: 500 });
+			return new Response(
+				'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		const result = await new Provider([], undefined, { baseDelayMs: 5 }).stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(hits).toBe(3);
+		expect(result.message.text).toBe("ok");
+	});
+
+	test("exhausts retries with an informative error that hides secrets", async () => {
+		let hits = 0;
+		server(() => {
+			hits++;
+			return new Response(
+				JSON.stringify({
+					error: { message: "denied; key=test-only-secret" },
+				}),
+				{ status: 429 },
+			);
+		});
+		const error = await new Provider([], undefined, { baseDelayMs: 1 })
+			.stream(
+				"compatible/local-model",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			)
+			.then(
+				() => null,
+				(rejection: Error) => rejection,
+			);
+		expect(hits).toBe(3);
+		expect(error?.message).toContain("compatible/local-model");
+		expect(error?.message).toContain("HTTP 429");
+		expect(error?.message).toContain("rate limited");
+		expect(error?.message).toContain("retries exhausted after 3 attempts");
+		expect(error?.message).not.toContain("test-only-secret");
+	});
+
+	test("abort during retry backoff rejects promptly", async () => {
+		server(
+			() =>
+				new Response("busy", {
+					status: 429,
+					headers: { "retry-after": "20" },
+				}),
+		);
+		const controller = new AbortController();
+		const started = Date.now();
+		const pending = new Provider().stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			controller.signal,
+			() => {},
+		);
+		setTimeout(() => controller.abort(), 30);
+		await expect(pending).rejects.toThrow(/abort/i);
+		expect(Date.now() - started).toBeLessThan(2000);
+	});
+
+	test("parses empty tool arguments as {} and contains malformed ones", async () => {
+		server(
+			() =>
+				new Response(
+					[
+						'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":""}},{"index":1,"id":"call_b","function":{"name":"write","arguments":"{\\"path\\":"}}]},"finish_reason":null}]}\n\n',
+						'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+						"data: [DONE]\n\n",
+					].join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const result = await new Provider().stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(result.message.calls).toEqual([
+			{ id: "call_a", name: "read", args: {} },
+			{
+				id: "call_b",
+				name: "write",
+				args: {
+					_error: "tool arguments were not valid JSON",
+					_raw: '{"path":',
+				},
+			},
+		]);
+		expect(result.stopReason).toBe("toolUse");
+	});
+
+	test("surfaces stopReason length on a max-token cutoff", async () => {
+		server(
+			() =>
+				new Response(
+					[
+						'data: {"choices":[{"delta":{"content":"cut"},"finish_reason":null}]}\n\n',
+						'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":9}}\n\n',
+						"data: [DONE]\n\n",
+					].join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const result = await new Provider().stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(result.message.text).toBe("cut");
+		expect(result.stopReason).toBe("length");
+	});
+
+	test("retries pi-ai requests and surfaces stopReason length", async () => {
+		let hits = 0;
+		const instance = Bun.serve({
+			port: 0,
+			fetch: async () => {
+				hits++;
+				if (hits === 1)
+					return new Response(
+						JSON.stringify({ error: { message: "overloaded" } }),
+						{ status: 500 },
+					);
+				return new Response(
+					[
+						'data: {"choices":[{"delta":{"content":"pi"},"finish_reason":null}]}\n\n',
+						'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n',
+						"data: [DONE]\n\n",
+					].join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		servers.push(instance);
+		process.env.OPENAI_BASE_URL = `http://127.0.0.1:${instance.port}/v1`;
+		process.env.OPENAI_API_KEY = "fake-openai-key";
+		const result = await new Provider([], undefined, { baseDelayMs: 5 }).stream(
+			"gpt-4o-mini",
+			"sys",
+			[{ role: "user", text: "hello" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(hits).toBe(2);
+		expect(result.message.text).toBe("pi");
+		expect(result.stopReason).toBe("length");
+	});
 });

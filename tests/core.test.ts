@@ -1,5 +1,8 @@
 import { test, expect } from "bun:test";
 import { Core } from "../src/core";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 test("Blood decides each turn, approval, context and worker limits", async () => {
 	const core = new Core("test", "main");
 	try {
@@ -20,6 +23,11 @@ test("Blood decides each turn, approval, context and worker limits", async () =>
 		]);
 		expect(await core.send("compact", { text: "summary" })).toBe("ok");
 		expect(JSON.parse(await core.send("context"))).toEqual(["summary"]);
+		await core.send("restore", { text: "kept" });
+		expect(JSON.parse(await core.send("context"))).toEqual([
+			"summary",
+			"kept",
+		]);
 		for (let i = 0; i < 3; i++)
 			expect(await core.send("acquire")).toBe("allow");
 		expect(await core.send("acquire")).toBe("deny");
@@ -27,6 +35,56 @@ test("Blood decides each turn, approval, context and worker limits", async () =>
 		expect(await core.send("acquire")).toBe("allow");
 	} finally {
 		core.close();
+	}
+});
+test("crashed core restarts with context replayed, two restarts max", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "rupture-core-"));
+	const shim = join(dir, "shim.ts");
+	writeFileSync(
+		shim,
+		`#!${process.execPath}
+const ctx = [];
+for await (const line of console) {
+	const r = JSON.parse(line);
+	if (r.event === "boom") process.exit(9);
+	if (r.event === "compact") ctx.length = 0;
+	if (["user", "assistant", "result", "restore", "compact"].includes(r.event))
+		ctx.push(r.text);
+	const text = r.event === "context" ? JSON.stringify(ctx) : "ok";
+	console.log(
+		JSON.stringify({
+			v: 1,
+			id: r.id,
+			session: r.session,
+			agent: r.agent,
+			event: "ok",
+			text,
+		}),
+	);
+}
+`,
+	);
+	chmodSync(shim, 0o755);
+	const prior = process.env.RUPTURE_CORE;
+	process.env.RUPTURE_CORE = shim;
+	const core = new Core("test", "main");
+	try {
+		await core.send("user", { text: "alpha" });
+		await core.send("assistant", { text: "beta" });
+		for (let round = 0; round < 2; round++) {
+			await expect(core.send("boom")).rejects.toThrow("Blood core crashed");
+			expect(JSON.parse(await core.send("context"))).toEqual([
+				"alpha",
+				"beta",
+			]);
+		}
+		await expect(core.send("boom")).rejects.toThrow("Blood core crashed");
+		await expect(core.send("context")).rejects.toThrow("Blood core crashed");
+	} finally {
+		if (prior === undefined) delete process.env.RUPTURE_CORE;
+		else process.env.RUPTURE_CORE = prior;
+		core.close();
+		rmSync(dir, { recursive: true, force: true });
 	}
 });
 test("worker cannot start child or external tools, only edit in slot", async () => {
@@ -57,6 +115,12 @@ test("Blood rejects invalid turn order and enforces budget and cancellation", as
 		expect(await core.send("budget", { count: 80, limit: 100 })).toBe(
 			"compact",
 		);
+		expect(await core.send("compact", { text: "mid-summary" })).toBe("ok");
+		await core.send("restore", { text: "kept-turn" });
+		expect(JSON.parse(await core.send("context"))).toEqual([
+			"mid-summary",
+			"kept-turn",
+		]);
 		await core.send("cancel");
 		expect(await core.send("user", { text: "hello" })).toBe("model");
 	} finally {

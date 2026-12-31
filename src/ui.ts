@@ -43,15 +43,22 @@ const colors = {
 	yellow: "#e7bd67",
 };
 
-function safeText(value: string, limit = 12000): string {
+const inputLimit = 120000;
+const logLimit = 12000;
+const streamLimit = 1000000;
+
+function clean(value: string): string {
 	return (
 		String(value)
 			// biome-ignore lint/suspicious/noControlCharactersInRegex: Remove ANSI escape sequences from untrusted terminal text.
 			.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
 			// biome-ignore lint/suspicious/noControlCharactersInRegex: Preserve only printable input, tabs and newlines.
 			.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
-			.slice(0, limit)
 	);
+}
+
+function safeText(value: string, limit = logLimit): string {
+	return clean(value).slice(0, limit);
 }
 
 function label(
@@ -237,7 +244,10 @@ export async function startUI(
 			{ name: "kpenter", shift: true, action: "newline" },
 		],
 		onSubmit: () => {
-			const input = safeText(editor.plainText).trim();
+			const full = clean(editor.plainText);
+			if (full.length > inputLimit)
+				capNotice(`input truncated to ${inputLimit} chars`);
+			const input = full.slice(0, inputLimit).trim();
 			if (input) {
 				if (prompts.at(-1) !== input) prompts.push(input);
 				recall = prompts.length;
@@ -321,6 +331,51 @@ export async function startUI(
 		colors.muted,
 	);
 	statusbar.add(locationText);
+	let lastStatus = "● Ready";
+	let hintShown = false;
+	const capNotice = (note: string): void => {
+		lastStatus = safeText(note, 500);
+		statusText.content = lastStatus;
+	};
+	const slashCommands = [
+		"/help",
+		"/login",
+		"/auth",
+		"/logout",
+		"/new",
+		"/sessions",
+		"/resume",
+		"/branch",
+		"/export",
+		"/compact",
+		"/model",
+		"/agents",
+		"/diff",
+		"/mcp",
+		"/lsp",
+		"/settings",
+		"/quit",
+		"/exit",
+	];
+	const slashMatches = (): string[] => {
+		const text = editor.plainText;
+		return text.startsWith("/") && !/\s/.test(text)
+			? slashCommands.filter((command) => command.startsWith(text))
+			: [];
+	};
+	const updateSlashHint = (): void => {
+		const matches = slashMatches();
+		if (matches.length) {
+			hintShown = true;
+			statusText.content = safeText(
+				`matches: ${editor.plainText} → ${matches.join(" ")}`,
+				500,
+			);
+		} else if (hintShown) {
+			hintShown = false;
+			statusText.content = lastStatus;
+		}
+	};
 	screen.add(top);
 	screen.add(body);
 	screen.add(statusbar);
@@ -357,6 +412,7 @@ export async function startUI(
 	overlay.add(overlayContent);
 	screen.add(overlay);
 	renderer.root.add(screen);
+	editor.onContentChange = () => updateSlashHint();
 	editor.focus();
 
 	let streaming: MarkdownRenderable | undefined;
@@ -387,9 +443,12 @@ export async function startUI(
 	];
 
 	const appendMarkdown = (text: string): MarkdownRenderable => {
+		const full = clean(text);
+		if (full.length > logLimit)
+			capNotice(`log entry truncated to ${logLimit} chars`);
 		const node = new MarkdownRenderable(renderer, {
 			width: "100%",
-			content: safeText(text),
+			content: full.slice(0, logLimit),
 			syntaxStyle: markdownStyle,
 			conceal: true,
 		});
@@ -528,6 +587,26 @@ export async function startUI(
 			return;
 		}
 		if (
+			(name === "tab" || name === "right") &&
+			!key.ctrl &&
+			!key.alt &&
+			!key.meta &&
+			!key.shift
+		) {
+			const matches = slashMatches();
+			if (matches.length === 1 && matches[0] !== editor.plainText) {
+				key.preventDefault?.();
+				key.stopPropagation?.();
+				editor.setText(matches[0] ?? "");
+				editor.gotoBufferEnd();
+				return;
+			}
+			if (name === "tab" && matches.length) {
+				key.preventDefault?.();
+				return;
+			}
+		}
+		if (
 			(name === "up" || name === "down") &&
 			prompts.length &&
 			(!editor.plainText || editor.plainText === prompts[recall])
@@ -588,12 +667,15 @@ export async function startUI(
 			appendMarkdown(text);
 		},
 		delta(text: string) {
-			const clean = safeText(text);
 			if (!streaming) streaming = appendMarkdown("");
-			streaming.content = safeText(streaming.content + clean, 1000000);
+			const combined = streaming.content + clean(text);
+			if (combined.length > streamLimit)
+				capNotice(`stream truncated to ${streamLimit} chars`);
+			streaming.content = combined.slice(0, streamLimit);
 		},
 		status(text: string) {
-			statusText.content = safeText(text, 500);
+			lastStatus = safeText(text, 500);
+			statusText.content = lastStatus;
 			conversationHeader.content = `  CONVERSATION  ·  ${safeText(text, 100)}`;
 		},
 		agents(lines: string[]) {

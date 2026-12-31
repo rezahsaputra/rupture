@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (runs blood check and blood test)
+        run: docker build -t rupture:local .
+      - name: Typecheck, lint, and test with coverage
+        run: docker run --rm --entrypoint sh rupture:local -c 'bun run check && bun run lint && bun test --coverage'
