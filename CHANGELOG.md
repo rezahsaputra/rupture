@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Honest provider routing with new prefixes `google`/`gemini`, `groq`, `deepseek`, `mistral`, `xai`, `cerebras`, `openrouter` (per-provider API-key envs); unknown prefixes are rejected with the known list.
+- Reasoning effort via a `#low|#medium|#high` model-id suffix; streamed reasoning shown on the status line.
+- `RUPTURE_FALLBACK_MODEL`: one fallback attempt after retries are exhausted, surfaced in the result.
+- Headless `--output json`, prompts from stdin, and `--verbose` debug logging to `~/.rupture/logs` with secret redaction and rotation.
+- MCP servers allowed by permission rules are exposed as native model tools (`mcp__server__tool`); HTTP MCP servers support `headers` with `${ENV}` expansion.
+- `web` tool: SSRF-guarded page fetching (private/loopback addresses blocked on every redirect hop).
+- Subagent transcripts persisted under `~/.rupture/transcripts`; `/focus [job]` inspects them; `/usage` reports totals, context, queue, and account state.
+- `rupture update` in both launchers; `Release` workflow publishes `ghcr.io/rezahsaputra/rupture` on `v*` tags.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
@@ -42,5 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resume skips empty sessions.
 - Input truncation is made visible.
 
+[0.3.0]: https://github.com/rezahsaputra/rupture/releases/tag/v0.3.0
 [0.2.0]: https://github.com/rezahsaputra/rupture/releases/tag/v0.2.0
 [0.1.0]: https://github.com/rezahsaputra/rupture/releases/tag/v0.1.0

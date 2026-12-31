@@ -1,8 +1,45 @@
 import { test, expect } from "bun:test";
 import { Core } from "../src/core";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Log } from "../src/log";
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+// Crash shim: a stand-in core that records context and exits on "boom".
+function writeShim(dir: string): string {
+	const shim = join(dir, "shim.ts");
+	writeFileSync(
+		shim,
+		`#!${process.execPath}
+const ctx = [];
+for await (const line of console) {
+	const r = JSON.parse(line);
+	if (r.event === "boom") process.exit(9);
+	if (r.event === "compact") ctx.length = 0;
+	if (["user", "assistant", "result", "restore", "compact"].includes(r.event))
+		ctx.push(r.text);
+	const text = r.event === "context" ? JSON.stringify(ctx) : "ok";
+	console.log(
+		JSON.stringify({
+			v: 1,
+			id: r.id,
+			session: r.session,
+			agent: r.agent,
+			event: "ok",
+			text,
+		}),
+	);
+}
+`,
+	);
+	chmodSync(shim, 0o755);
+	return shim;
+}
 test("Blood decides each turn, approval, context and worker limits", async () => {
 	const core = new Core("test", "main");
 	try {
@@ -39,32 +76,7 @@ test("Blood decides each turn, approval, context and worker limits", async () =>
 });
 test("crashed core restarts with context replayed, two restarts max", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "rupture-core-"));
-	const shim = join(dir, "shim.ts");
-	writeFileSync(
-		shim,
-		`#!${process.execPath}
-const ctx = [];
-for await (const line of console) {
-	const r = JSON.parse(line);
-	if (r.event === "boom") process.exit(9);
-	if (r.event === "compact") ctx.length = 0;
-	if (["user", "assistant", "result", "restore", "compact"].includes(r.event))
-		ctx.push(r.text);
-	const text = r.event === "context" ? JSON.stringify(ctx) : "ok";
-	console.log(
-		JSON.stringify({
-			v: 1,
-			id: r.id,
-			session: r.session,
-			agent: r.agent,
-			event: "ok",
-			text,
-		}),
-	);
-}
-`,
-	);
-	chmodSync(shim, 0o755);
+	const shim = writeShim(dir);
 	const prior = process.env.RUPTURE_CORE;
 	process.env.RUPTURE_CORE = shim;
 	const core = new Core("test", "main");
@@ -80,6 +92,30 @@ for await (const line of console) {
 		}
 		await expect(core.send("boom")).rejects.toThrow("Blood core crashed");
 		await expect(core.send("context")).rejects.toThrow("Blood core crashed");
+	} finally {
+		if (prior === undefined) delete process.env.RUPTURE_CORE;
+		else process.env.RUPTURE_CORE = prior;
+		core.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+test("optional log records spawn, crash, restart and replay", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "rupture-core-"));
+	const shim = writeShim(dir);
+	const prior = process.env.RUPTURE_CORE;
+	process.env.RUPTURE_CORE = shim;
+	const log = new Log(dir, "core", true);
+	const core = new Core("test", "main", "main", log.child("core:main"));
+	try {
+		await core.send("user", { text: "alpha" });
+		await expect(core.send("boom")).rejects.toThrow("Blood core crashed");
+		expect(JSON.parse(await core.send("context"))).toEqual(["alpha"]);
+		const text = readFileSync(join(dir, "core.log"), "utf8");
+		expect(text).toContain("[core:main]");
+		expect(text).toContain("core spawn");
+		expect(text).toContain("core crashed");
+		expect(text).toContain("core restart");
+		expect(text).toContain("core replayed");
 	} finally {
 		if (prior === undefined) delete process.env.RUPTURE_CORE;
 		else process.env.RUPTURE_CORE = prior;

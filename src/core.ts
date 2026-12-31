@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
+import type { Log } from "./log";
 
 export type Role = "main" | "worker" | "reviewer" | "explorer";
 type Fields = {
@@ -28,7 +29,7 @@ export class Core {
 	private closed = false;
 	private restarts = 0;
 	private restoring?: Promise<void>;
-	private log: { event: string; text: string }[] = [];
+	private ledger: { event: string; text: string }[] = [];
 	private pending = new Map<
 		number,
 		{ resolve: (v: string) => void; reject: (e: Error) => void }
@@ -37,11 +38,13 @@ export class Core {
 		private session: string,
 		private role: Role,
 		private agent: string = role,
+		private log?: Log,
 	) {
 		this.child = this.start();
 	}
 	private start() {
 		const child = boot();
+		this.log?.debug("core spawn", { role: this.role, agent: this.agent });
 		const stale = () => child !== this.child;
 		const fail = (e: Error) => {
 			if (stale()) return;
@@ -54,11 +57,16 @@ export class Core {
 		child.on("close", () => {
 			if (stale() || this.closed) return;
 			fail(new Error("Blood core crashed — turn aborted"));
+			this.log?.error("core crashed", { restarts: this.restarts });
 			if (this.restarts++ >= 2) return;
 			this.failure = undefined;
+			this.log?.info("core restart", { attempt: this.restarts });
 			const next = this.start();
 			this.child = next;
 			const gate: Promise<void> = this.replay()
+				.then(() => {
+					this.log?.debug("core replayed", { events: this.ledger.length });
+				})
 				.catch((e) => {
 					if (this.child === next)
 						this.failure = e instanceof Error ? e : new Error(String(e));
@@ -143,19 +151,20 @@ export class Core {
 	// its conversation replayed. Turn position, budget accrual, round counts
 	// and subagent slots live only in the Blood core and are not recovered.
 	private async replay() {
-		for (const e of this.log) await this.post(e.event, { text: e.text });
+		for (const e of this.ledger) await this.post(e.event, { text: e.text });
 	}
 	async send(event: string, fields: Fields = {}): Promise<string> {
 		while (this.restoring) await this.restoring;
 		if (this.failure) throw this.failure;
 		const text = await this.post(event, fields);
-		if (event === "compact") this.log = [{ event, text: fields.text ?? "" }];
+		if (event === "compact") this.ledger = [{ event, text: fields.text ?? "" }];
 		else if (["user", "assistant", "result", "restore"].includes(event))
-			this.log.push({ event: "restore", text: fields.text ?? "" });
+			this.ledger.push({ event: "restore", text: fields.text ?? "" });
 		return text;
 	}
 	close() {
 		this.closed = true;
+		this.log?.debug("core exit", { role: this.role, agent: this.agent });
 		const stopped = new Error("Blood core stopped");
 		for (const { reject } of this.pending.values()) reject(stopped);
 		this.pending.clear();

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Engine } from "../src/engine";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	writeFileSync,
 	readFileSync,
@@ -10,12 +11,23 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Provider, type Msg } from "../src/provider";
+import type { Config } from "../src/integrations";
+import {
+	McpServer,
+	WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
+import { z } from "zod";
 type Ask = (
 	q: string,
 	confirm: boolean,
 	extra?: readonly string[],
 ) => Promise<string>;
-function setup(provider = new Provider(), approve: string | Ask = "no", git = false) {
+function setup(
+	provider = new Provider(),
+	approve: string | Ask = "no",
+	git = false,
+	opts: { config?: Config; prepare?: (root: string, home: string) => void } = {},
+) {
 	const root = mkdtempSync(join(tmpdir(), "rupture-"));
 	const home = mkdtempSync(join(tmpdir(), "rupture-home-"));
 	writeFileSync(join(root, "README.md"), "hello world\n");
@@ -43,9 +55,18 @@ function setup(provider = new Provider(), approve: string | Ask = "no", git = fa
 		},
 		close: () => {},
 	};
-	const engine = new Engine(root, home, {}, ui, "mock/local", provider);
+	opts.prepare?.(root, home);
+	const engine = new Engine(
+		root,
+		home,
+		opts.config ?? {},
+		ui,
+		"mock/local",
+		provider,
+	);
 	return {
 		root,
+		home,
 		engine,
 		out,
 		asks,
@@ -499,6 +520,220 @@ test("cancellation releases the turn and accepts another prompt", async () => {
 		p.stream = stream;
 		expect(await t.engine.submit("continue")).toBe("continue");
 	} finally {
+		await t.close();
+	}
+});
+test("native MCP tools: allowed server exposed and callable, denied server hidden, generic mcp kept", async () => {
+	const http = Bun.serve({
+		port: 0,
+		fetch: async (req) => {
+			const server = new McpServer({ name: "fix", version: "1.0.0" });
+			server.registerTool(
+				"echo",
+				{ inputSchema: { value: z.string() } },
+				async ({ value }) => ({
+					content: [{ type: "text", text: "echo:" + value }],
+				}),
+			);
+			const transport = new WebStandardStreamableHTTPServerTransport({
+				sessionIdGenerator: undefined,
+			});
+			await server.connect(transport);
+			return transport.handleRequest(req);
+		},
+	});
+	const p = new Provider();
+	let n = 0;
+	let names: string[] = [];
+	let seen = "";
+	p.stream = async (_m, _s, msgs, tools) => {
+		if (n++ === 0) {
+			names = tools.map((x) => x.name);
+			return {
+				message: {
+					role: "assistant",
+					text: "",
+					calls: [
+						{ id: "c1", name: "mcp__fix__echo", args: { value: "native-ok" } },
+					],
+				},
+				cost: 0,
+				tokens: 1,
+			};
+		}
+		seen = msgs.at(-1)!.text;
+		return { message: { role: "assistant", text: "done" }, cost: 0, tokens: 1 };
+	};
+	const t = setup(p, "no", false, {
+		config: {
+			mcp: {
+				fix: { url: `http://127.0.0.1:${http.port}/mcp` },
+				blocked: { url: "http://127.0.0.1:9/mcp" },
+			},
+		},
+		prepare: (root) => {
+			mkdirSync(join(root, ".rupture"), { recursive: true });
+			writeFileSync(
+				join(root, ".rupture", "settings.json"),
+				JSON.stringify({ allow: ["mcp:fix"], deny: ["mcp:blocked"] }),
+			);
+		},
+	});
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("go")).toBe("done");
+		expect(names).toContain("mcp__fix__echo");
+		expect(names).toContain("mcp");
+		expect(names).toContain("web");
+		expect(names.some((x) => x.startsWith("mcp__blocked"))).toBe(false);
+		expect(seen).toContain("echo:native-ok");
+		expect(t.asks).toHaveLength(0);
+	} finally {
+		http.stop(true);
+		await t.close();
+	}
+});
+test("web tool asks, fetches a local fixture, and persists an origin rule on always", async () => {
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () =>
+			new Response(
+				"<html><head><title>Fixture</title></head><body>hello web</body></html>",
+				{ headers: { "content-type": "text/html" } },
+			),
+	});
+	const url = `http://127.0.0.1:${server.port}/page`;
+	const p = new Provider();
+	let n = 0;
+	let seen = "";
+	p.stream = async (_m, _s, msgs) => {
+		if (n++ === 0)
+			return {
+				message: {
+					role: "assistant",
+					text: "",
+					calls: [{ id: "c1", name: "web", args: { url } }],
+				},
+				cost: 0,
+				tokens: 1,
+			};
+		seen = msgs.at(-1)!.text;
+		return { message: { role: "assistant", text: "done" }, cost: 0, tokens: 1 };
+	};
+	const prior = process.env.RUPTURE_WEB_ALLOW_LOCAL;
+	process.env.RUPTURE_WEB_ALLOW_LOCAL = "1";
+	const t = setup(p, "always");
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("fetch it")).toBe("done");
+		expect(t.asks).toHaveLength(1);
+		expect(t.asks[0].q).toBe("Fetch " + url);
+		expect(seen).toContain("Fixture");
+		expect(seen).toContain(`${url} (200)`);
+		expect(seen).toContain("hello web");
+		const saved = JSON.parse(
+			readFileSync(join(t.root, ".rupture", "settings.json"), "utf8"),
+		);
+		expect(saved.allow).toContain(`web:http://127.0.0.1:${server.port}/*`);
+	} finally {
+		if (prior === undefined) delete process.env.RUPTURE_WEB_ALLOW_LOCAL;
+		else process.env.RUPTURE_WEB_ALLOW_LOCAL = prior;
+		server.stop(true);
+		await t.close();
+	}
+});
+test("/usage reports model, mode, totals, context, queue and jobs", async () => {
+	const t = setup();
+	try {
+		await t.engine.open();
+		await t.engine.submit("hello");
+		await t.engine.submit("/mode auto-edit");
+		const before = t.out.length;
+		await t.engine.submit("/usage");
+		const text = t.out.slice(before).join("\n");
+		expect(text).toContain("Model · mock/local · auto-edit");
+		expect(text).toMatch(/Tokens · \d+ · Cost · \$\d+\.\d{4}/);
+		expect(text).toMatch(/Context · ~\d+ \/ \d+ tokens/);
+		expect(text).toContain("Queued · 0 · Jobs · 0");
+	} finally {
+		await t.close();
+	}
+});
+test("subagent transcripts persist to disk and /focus prints them", async () => {
+	const p = new Provider();
+	let rounds = 0;
+	p.stream = async (_m, system) => {
+		if (system.endsWith("main")) {
+			if (!rounds++)
+				return {
+					message: {
+						role: "assistant",
+						text: "",
+						calls: [
+							{
+								id: "t1",
+								name: "task",
+								args: { role: "explorer", prompt: "scan" },
+							},
+							{ id: "w1", name: "wait", args: {} },
+						],
+					},
+					cost: 0,
+					tokens: 1,
+				};
+			return {
+				message: { role: "assistant", text: "done" },
+				cost: 0,
+				tokens: 1,
+			};
+		}
+		return {
+			message: { role: "assistant", text: "found-it" },
+			cost: 0,
+			tokens: 1,
+		};
+	};
+	const t = setup(p, "yes");
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("spawn")).toBe("done");
+		const file = join(t.home, "transcripts", t.engine.id + "-explorer-1.jsonl");
+		expect(existsSync(file)).toBe(true);
+		const lines = readFileSync(file, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		expect(lines.some((e) => e.text === "found-it")).toBe(true);
+		let before = t.out.length;
+		await t.engine.submit("/focus");
+		expect(t.out.slice(before).join("\n")).toContain("explorer-1 · ready");
+		before = t.out.length;
+		await t.engine.submit("/focus explorer-1");
+		const focus = t.out.slice(before).join("\n");
+		expect(focus).toContain("explorer-1 · explorer · ready");
+		expect(focus).toContain("[user] scan");
+		expect(focus).toContain("[assistant] found-it");
+	} finally {
+		await t.close();
+	}
+});
+test("RUPTURE_DEBUG=1 writes a session debug log with tool-call lines", async () => {
+	const prior = process.env.RUPTURE_DEBUG;
+	process.env.RUPTURE_DEBUG = "1";
+	const t = setup();
+	try {
+		await t.engine.open();
+		await t.engine.submit("demo");
+		const file = join(t.home, "logs", t.engine.id + ".log");
+		expect(existsSync(file)).toBe(true);
+		const text = readFileSync(file, "utf8");
+		expect(text).toContain("turn start");
+		expect(text).toContain('"name":"read"');
+		expect(text).toContain("turn end");
+	} finally {
+		if (prior === undefined) delete process.env.RUPTURE_DEBUG;
+		else process.env.RUPTURE_DEBUG = prior;
 		await t.close();
 	}
 });

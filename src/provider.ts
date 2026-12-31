@@ -29,11 +29,104 @@ export type StreamResult = {
 	tokens: number;
 	cost: number;
 	stopReason?: string;
+	/** Set to the RUPTURE_FALLBACK_MODEL id when the fallback model produced
+	 *  this result after the primary model's retries were exhausted. */
+	model?: string;
 };
 export type RetryOptions = { attempts?: number; baseDelayMs?: number };
+export type Effort = "low" | "medium" | "high";
 
 const modelCatalog = builtinModels();
 const DEFAULT_MODELS = ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"];
+/** One pi-ai-backed prefix: catalog provider, API-key env var, and the api +
+ *  baseUrl used when a model id is absent from the catalog. Verified against
+ *  pi-ai 1.12 env-api-keys and providers/data. */
+type PiRoute = { provider: string; env: string; api: Api; baseUrl: string };
+const GOOGLE_ROUTE: PiRoute = {
+	provider: "google",
+	env: "GEMINI_API_KEY",
+	api: "google-generative-ai",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+};
+const OPENAI_ROUTE: PiRoute = {
+	provider: "openai",
+	env: "OPENAI_API_KEY",
+	api: "openai-completions",
+	baseUrl: "https://api.openai.com/v1",
+};
+const PI_PREFIXES: Record<string, PiRoute> = {
+	openai: OPENAI_ROUTE,
+	anthropic: {
+		provider: "anthropic",
+		env: "ANTHROPIC_API_KEY",
+		api: "anthropic-messages",
+		baseUrl: "https://api.anthropic.com",
+	},
+	google: GOOGLE_ROUTE,
+	gemini: GOOGLE_ROUTE,
+	groq: {
+		provider: "groq",
+		env: "GROQ_API_KEY",
+		api: "openai-completions",
+		baseUrl: "https://api.groq.com/openai/v1",
+	},
+	deepseek: {
+		provider: "deepseek",
+		env: "DEEPSEEK_API_KEY",
+		api: "openai-completions",
+		baseUrl: "https://api.deepseek.com",
+	},
+	mistral: {
+		provider: "mistral",
+		env: "MISTRAL_API_KEY",
+		api: "mistral-conversations",
+		baseUrl: "https://api.mistral.ai",
+	},
+	xai: {
+		provider: "xai",
+		env: "XAI_API_KEY",
+		api: "openai-responses",
+		baseUrl: "https://api.x.ai/v1",
+	},
+	cerebras: {
+		provider: "cerebras",
+		env: "CEREBRAS_API_KEY",
+		api: "openai-completions",
+		baseUrl: "https://api.cerebras.ai/v1",
+	},
+	openrouter: {
+		provider: "openrouter",
+		env: "OPENROUTER_API_KEY",
+		api: "openai-completions",
+		baseUrl: "https://openrouter.ai/api/v1",
+	},
+};
+const EXTRA_PREFIXES = [
+	"google",
+	"groq",
+	"deepseek",
+	"mistral",
+	"xai",
+	"cerebras",
+	"openrouter",
+];
+const KNOWN_PREFIXES = [
+	"chatgpt",
+	...Object.keys(PI_PREFIXES),
+	"compatible",
+	"mock",
+];
+const EFFORTS = new Set(["low", "medium", "high"]);
+function splitEffort(model: string): { id: string; effort?: Effort } {
+	const hash = model.indexOf("#");
+	if (hash < 0) return { id: model };
+	const effort = model.slice(hash + 1);
+	if (!EFFORTS.has(effort))
+		throw new Error(
+			`unknown reasoning effort "#${effort}" in "${model}" (expected #low, #medium, or #high)`,
+		);
+	return { id: model.slice(0, hash), effort: effort as Effort };
+}
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 529]);
 const RETRY_AFTER_CAP_MS = 30_000;
 const NETWORK_PATTERN =
@@ -48,6 +141,9 @@ class TransientError extends Error {
 		super(message);
 	}
 }
+
+/** A retryable-class failure whose retries ran out: the only fallback trigger. */
+class ExhaustedError extends Error {}
 
 function sanitize(text: string, secret?: string): string {
 	let out = text;
@@ -241,6 +337,7 @@ export class Provider {
 	private async withRetry<T>(
 		signal: AbortSignal,
 		run: (markStreamed: () => void) => Promise<T>,
+		attempts = this.retryAttempts,
 	): Promise<T> {
 		let streamed = false;
 		const markStreamed = () => {
@@ -256,8 +353,8 @@ export class Provider {
 					throw new Error(
 						`${error.message} (stream failed after partial output; not retried)`,
 					);
-				if (attempt >= this.retryAttempts)
-					throw new Error(
+				if (attempt >= attempts)
+					throw new ExhaustedError(
 						`${error.message} (retries exhausted after ${attempt} attempts)`,
 					);
 				const base = this.retryBaseMs * 2 ** (attempt - 1);
@@ -275,7 +372,7 @@ export class Provider {
 		delta: (text: string) => void,
 	) {
 		return this.streamPi(
-			"openai",
+			OPENAI_ROUTE,
 			r.id,
 			r.system,
 			r.messages,
@@ -283,7 +380,7 @@ export class Provider {
 			key,
 			signal,
 			delta,
-			true,
+			{ subscription: true },
 		);
 	}
 	models(): string[] {
@@ -297,12 +394,21 @@ export class Provider {
 			);
 		});
 		models.unshift(...this.planModels.map((id) => `chatgpt/${id}`));
+		for (const prefix of EXTRA_PREFIXES) {
+			const route = PI_PREFIXES[prefix];
+			if (!route || !process.env[route.env]) continue;
+			const first = modelCatalog.getModels(route.provider)[0];
+			if (first) models.push(`${prefix}/${first.id}`);
+		}
 		models.push("mock/local");
 		if (process.env.RUPTURE_BASE_URL) models.push("compatible/local");
 		return models;
 	}
 
 	limit(model: string): number {
+		const hash = model.indexOf("#");
+		if (hash >= 0) model = model.slice(0, hash);
+		if (model.startsWith("gemini/")) model = `google/${model.slice(7)}`;
 		if (model.startsWith("chatgpt/"))
 			model =
 				"openai/" +
@@ -332,44 +438,89 @@ export class Provider {
 		tools: Tool[],
 		signal: AbortSignal,
 		onDelta: (s: string) => void,
+		onThinking?: (chunk: string) => void,
 	): Promise<StreamResult> {
 		if (signal.aborted) throw new Error("Request aborted");
-		if (model.startsWith("chatgpt/"))
+		try {
+			return await this.route(
+				model,
+				system,
+				messages,
+				tools,
+				signal,
+				onDelta,
+				onThinking,
+			);
+		} catch (error) {
+			const fallback = process.env.RUPTURE_FALLBACK_MODEL;
+			const bare = (m: string) => m.split("#", 1)[0] ?? m;
+			if (
+				!(error instanceof ExhaustedError) ||
+				!fallback ||
+				model.startsWith("chatgpt/") ||
+				bare(fallback) === bare(model)
+			)
+				throw error;
+			try {
+				const result = await this.route(
+					fallback,
+					system,
+					messages,
+					tools,
+					signal,
+					onDelta,
+					onThinking,
+					1,
+				);
+				return { ...result, model: fallback };
+			} catch {
+				if (signal.aborted) throw new Error("Request aborted");
+				throw new Error(`${error.message} (fallback ${fallback} also failed)`);
+			}
+		}
+	}
+
+	private route(
+		model: string,
+		system: string,
+		messages: Msg[],
+		tools: Tool[],
+		signal: AbortSignal,
+		onDelta: (s: string) => void,
+		onThinking?: (chunk: string) => void,
+		attempts?: number,
+	): Promise<StreamResult> {
+		const { id: stripped, effort } = splitEffort(model);
+		if (stripped.startsWith("chatgpt/"))
 			return planStream(
-				{ id: model.slice(8), system, messages, tools },
+				{ id: stripped.slice(8), system, messages, tools },
 				signal,
 				onDelta,
 			);
-		if (model === "mock/local")
+		if (stripped === "mock/local")
 			return this.mockStream(messages, signal, onDelta);
 
-		const provider = model.startsWith("compatible/")
-			? "compatible"
-			: model.startsWith("anthropic/") || model.startsWith("claude-")
-				? "anthropic"
-				: "openai";
-		const id = model.includes("/")
-			? model.slice(model.indexOf("/") + 1)
-			: model;
-		const apiKey =
-			provider === "compatible"
-				? process.env.RUPTURE_API_KEY
-				: provider === "anthropic"
-					? process.env.ANTHROPIC_API_KEY
-					: process.env.OPENAI_API_KEY;
-		if (!apiKey && provider !== "compatible")
-			throw new Error(
-				`${provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"} is not configured`,
-			);
-		if (provider === "compatible" && !process.env.RUPTURE_BASE_URL)
-			throw new Error("RUPTURE_BASE_URL is not configured");
-		if (provider !== "compatible") {
+		if (!stripped.startsWith("compatible/")) {
+			const slash = stripped.indexOf("/");
+			const prefix =
+				slash > 0
+					? stripped.slice(0, slash)
+					: stripped.startsWith("claude-")
+						? "anthropic"
+						: "openai";
+			const id = slash > 0 ? stripped.slice(slash + 1) : stripped;
+			const route = PI_PREFIXES[prefix];
+			if (!route)
+				throw new Error(
+					`unknown model prefix "${prefix}/" (known: ${KNOWN_PREFIXES.join(", ")})`,
+				);
+			const apiKey = process.env[route.env];
 			if (!apiKey)
 				throw new Error(
-					`${provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"} is not configured`,
+					`${route.env} is not configured (set ${route.env} for ${prefix}/ models)`,
 				);
 			return this.streamPi(
-				provider,
+				route,
 				id,
 				system,
 				messages,
@@ -377,9 +528,12 @@ export class Provider {
 				apiKey,
 				signal,
 				onDelta,
+				{ effort, onThinking, attempts },
 			);
 		}
 
+		const id = stripped.slice("compatible/".length);
+		const apiKey = process.env.RUPTURE_API_KEY;
 		const baseUrl = process.env.RUPTURE_BASE_URL;
 		if (!baseUrl) throw new Error("RUPTURE_BASE_URL is not configured");
 		const url = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
@@ -387,8 +541,8 @@ export class Provider {
 			"content-type": "application/json",
 		};
 		if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-		const body = this.openAiBody(id, system, messages, tools);
-		return this.withRetry(signal, async (markStreamed) => {
+		const body = this.openAiBody(id, system, messages, tools, effort);
+		const attempt = async (markStreamed: () => void): Promise<StreamResult> => {
 			let response: Response;
 			try {
 				response = await fetch(url, {
@@ -453,6 +607,13 @@ export class Provider {
 						markStreamed();
 						onDelta(delta.content);
 					}
+					if (
+						typeof delta.reasoning_content === "string" &&
+						delta.reasoning_content
+					) {
+						markStreamed();
+						onThinking?.(delta.reasoning_content);
+					}
 					const streamedCalls = Array.isArray(delta.tool_calls)
 						? delta.tool_calls
 						: [];
@@ -499,11 +660,12 @@ export class Provider {
 				cost: 0,
 				stopReason: normalizeStop(finishReason),
 			};
-		});
+		};
+		return this.withRetry(signal, attempt, attempts);
 	}
 
 	private async streamPi(
-		provider: "openai" | "anthropic",
+		route: PiRoute,
 		id: string,
 		system: string,
 		messages: Msg[],
@@ -511,24 +673,29 @@ export class Provider {
 		apiKey: string,
 		signal: AbortSignal,
 		onDelta: (s: string) => void,
-		subscription = false,
+		opts: {
+			subscription?: boolean;
+			effort?: Effort;
+			onThinking?: (chunk: string) => void;
+			attempts?: number;
+		} = {},
 	): Promise<StreamResult> {
+		const { subscription, effort, onThinking, attempts } = opts;
+		const provider = route.provider;
 		const anthropic = provider === "anthropic";
 		const catalogModel = modelCatalog.getModel(provider, id);
 		const baseUrl = subscription
 			? "https://api.openai.com/v1"
 			: anthropic
-				? (process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com")
-				: (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1");
-		const useLocalCompat = anthropic
-			? Boolean(process.env.ANTHROPIC_BASE_URL)
-			: Boolean(process.env.OPENAI_BASE_URL);
+				? (process.env.ANTHROPIC_BASE_URL ?? route.baseUrl)
+				: provider === "openai"
+					? (process.env.OPENAI_BASE_URL ?? route.baseUrl)
+					: (catalogModel?.baseUrl ?? route.baseUrl);
 		const api = subscription
 			? "openai-responses"
-			: useLocalCompat && !anthropic
+			: provider === "openai" && process.env.OPENAI_BASE_URL
 				? "openai-completions"
-				: (catalogModel?.api ??
-					(anthropic ? "anthropic-messages" : "openai-completions"));
+				: (catalogModel?.api ?? route.api);
 		const model = catalogModel
 			? ({ ...catalogModel, api, baseUrl } as PiModel<Api>)
 			: ({
@@ -544,18 +711,17 @@ export class Provider {
 				} as PiModel<Api>);
 		const context = {
 			systemPrompt: system,
-			messages: messages.map((message) =>
-				this.toPiMessage(message, provider, id),
-			),
+			messages: messages.map((message) => this.toPiMessage(message, route, id)),
 			tools: tools as PiTool[],
 		};
 		const label = subscription ? "chatgpt" : provider;
-		return this.withRetry(signal, async (markStreamed) => {
+		const attempt = async (markStreamed: () => void): Promise<StreamResult> => {
 			const stream = streamPiSimple(model, context, {
 				apiKey,
 				fetch: subscription ? this.planFetch : undefined,
 				signal,
 				maxRetries: 0,
+				reasoning: effort,
 			});
 			try {
 				for await (const event of stream) {
@@ -563,9 +729,12 @@ export class Provider {
 						markStreamed();
 						onDelta(event.delta);
 					}
+					if (event.type === "thinking_delta") {
+						markStreamed();
+						onThinking?.(event.delta);
+					}
 					if (event.type === "error") {
-						if (event.reason === "aborted")
-							throw new Error("Request aborted");
+						if (event.reason === "aborted") throw new Error("Request aborted");
 						throw remoteFailure(
 							label,
 							id,
@@ -608,14 +777,12 @@ export class Provider {
 				cost: result.usage.cost.total,
 				stopReason: normalizeStop(result.stopReason),
 			};
-		});
+		};
+		return this.withRetry(signal, attempt, attempts);
 	}
 
-	private toPiMessage(
-		message: Msg,
-		provider: "openai" | "anthropic",
-		model: string,
-	): PiMessage {
+	private toPiMessage(message: Msg, route: PiRoute, model: string): PiMessage {
+		const provider = route.provider;
 		if (message.role === "user")
 			return { role: "user", content: message.text, timestamp: Date.now() };
 		if (message.role === "tool")
@@ -648,8 +815,7 @@ export class Provider {
 					arguments: call.args,
 				})),
 			],
-			api:
-				provider === "anthropic" ? "anthropic-messages" : "openai-completions",
+			api: route.api,
 			provider,
 			model,
 			usage: {
@@ -670,6 +836,7 @@ export class Provider {
 		system: string,
 		messages: Msg[],
 		tools: Tool[],
+		effort?: Effort,
 	) {
 		const transcript: Record<string, unknown>[] = [];
 		if (system) transcript.push({ role: "system", content: system });
@@ -703,6 +870,7 @@ export class Provider {
 			messages: transcript,
 			stream: true,
 			stream_options: { include_usage: true },
+			...(effort ? { reasoning_effort: effort } : {}),
 			...(tools.length
 				? {
 						tools: tools.map((tool) => ({

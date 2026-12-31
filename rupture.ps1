@@ -24,6 +24,34 @@ if ($args[0] -eq 'logout' -and $args[1] -eq 'claude') {
     exit 0
 }
 
+function Invoke-RuptureBuild {
+    docker @compose build rupture
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build Rupture.' }
+}
+
+function Get-RuptureVersion {
+    try { (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version }
+    catch { 'unknown' }
+}
+
+# Updates the Rupture installation itself, so it always runs in the script's own directory.
+if ($args[0] -eq 'update') {
+    if ($args.Count -ne 1) { throw 'Use rupture update with no extra arguments.' }
+    git -C $PSScriptRoot rev-parse --is-inside-work-tree 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "The install directory $PSScriptRoot is not a git clone. Update manually." }
+    $dirty = git -C $PSScriptRoot status --porcelain
+    if ($LASTEXITCODE -ne 0) { throw "Cannot read the git status of $PSScriptRoot. Update manually." }
+    if ($dirty) { throw "The install directory $PSScriptRoot has local changes. Update manually." }
+    Write-Host "Current: Rupture $(Get-RuptureVersion) ($(git -C $PSScriptRoot rev-parse --short HEAD))"
+    git -C $PSScriptRoot pull --ff-only
+    if ($LASTEXITCODE -ne 0) { throw 'git pull --ff-only failed. Resolve manually in the install directory.' }
+    Write-Host "Updated: Rupture $(Get-RuptureVersion) ($(git -C $PSScriptRoot rev-parse --short HEAD))"
+    docker info --format '{{.ServerVersion}}' 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop with Linux containers first.' }
+    Invoke-RuptureBuild
+    exit 0
+}
+
 function Invoke-RuptureAccount {
     param([string] $Action, [bool] $NewAccount = $false)
     $run = @('run','--rm','--init','--cap-drop=ALL','--security-opt=no-new-privileges','--mount','type=volume,src=rupture-chatgpt-v1,dst=/home/bun/.rupture-auth')
@@ -47,6 +75,7 @@ if ($args.Count -eq 1 -and $args[0] -in @('--help','-h')) {
     Write-Host @'
 rupture [--resume] [--model provider/id] [--print] [prompt]
 rupture doctor
+rupture update                     Pull the latest Rupture and rebuild the image
 rupture login [chatgpt] [--new]    Continue with ChatGPT for Rupture
 rupture login status               Check Rupture and Claude Code
 rupture logout                     Sign out of ChatGPT in Rupture
@@ -67,8 +96,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop with Linux containers first.' }
     docker image inspect rupture:local --format '{{.Id}}' 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0 -or $env:RUPTURE_REBUILD -eq '1') {
-        docker @compose build rupture
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to build Rupture.' }
+        Invoke-RuptureBuild
     }
     docker volume create rupture-chatgpt-v1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot open the Rupture account store.' }

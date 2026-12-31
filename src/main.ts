@@ -34,8 +34,10 @@ const schema = z
 						args: z.array(z.string()).optional(),
 						env: z.record(z.string(), z.string()).optional(),
 						url: z.url({ protocol: /^https?$/ }).optional(),
+						headers: z.record(z.string(), z.string()).optional(),
 					})
-					.refine((x) => !!x.command !== !!x.url),
+					.refine((x) => !!x.command !== !!x.url)
+					.refine((x) => !x.headers || !!x.url),
 			)
 			.optional(),
 	})
@@ -51,8 +53,21 @@ function config(path: string) {
 	}
 }
 const usage =
-	"rupture [--resume] [--model provider/id] [--mode plan|ask|auto-edit|full-auto] [--print] [--version] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
+	"rupture [--resume] [--model provider/id] [--mode plan|ask|auto-edit|full-auto] [--print] [--output text|json] [--verbose] [--version] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude\nHeadless reads the prompt from stdin (max 1 MiB) when no prompt argument is given.";
 const MODES: readonly string[] = ["plan", "ask", "auto-edit", "full-auto"];
+const OUTPUTS: readonly string[] = ["text", "json"];
+let json = false;
+async function stdinPrompt() {
+	const max = 1 << 20;
+	let size = 0;
+	const parts: Uint8Array[] = [];
+	for await (const chunk of Bun.stdin.stream()) {
+		if (size < max) parts.push(chunk.subarray(0, max - size));
+		size += chunk.length;
+		if (size >= max) break;
+	}
+	return Buffer.concat(parts).toString("utf8").trim();
+}
 async function main() {
 	const { values, positionals } = parseArgs({
 		args: process.argv.slice(2),
@@ -65,6 +80,8 @@ async function main() {
 			resume: { type: "boolean" },
 			session: { type: "string" },
 			print: { type: "boolean", short: "p" },
+			output: { type: "string" },
+			verbose: { type: "boolean" },
 		},
 	});
 	if (values.help) {
@@ -89,6 +106,10 @@ async function main() {
 	if (modeFlag && !MODES.includes(modeFlag))
 		throw Error("--mode must be one of " + MODES.join(", ") + "\n" + usage);
 	const mode = (modeFlag || undefined) as Mode | undefined;
+	const output = values.output || "text";
+	if (!OUTPUTS.includes(output))
+		throw Error("--output must be one of " + OUTPUTS.join(", ") + "\n" + usage);
+	if (values.verbose) process.env.RUPTURE_DEBUG = "1";
 	const root = resolve(process.env.RUPTURE_ROOT || process.cwd());
 	const workspace = process.env.RUPTURE_WORKSPACE_ID || root;
 	const home = resolve(process.env.RUPTURE_HOME || join(homedir(), ".rupture"));
@@ -137,7 +158,7 @@ async function main() {
 					: process.env.RUPTURE_BASE_URL
 						? "compatible/local"
 						: "mock/local");
-	const prompt = positionals.join(" ");
+	let prompt = positionals.join(" ");
 	if (prompt === "doctor") {
 		const c = new Core("doctor", "main");
 		try {
@@ -198,6 +219,8 @@ async function main() {
 	const provider = new Provider(plans.models);
 	const headless =
 		values.print || !process.stdin.isTTY || !process.stdout.isTTY;
+	json = headless && output === "json";
+	if (headless && !prompt && !process.stdin.isTTY) prompt = await stdinPrompt();
 	if (headless && !prompt) throw Error(usage);
 	let engine: Engine,
 		ui: UI,
@@ -263,7 +286,7 @@ async function main() {
 		const noop = () => {};
 		ui = {
 			log: (s) => {
-				if (opened && prompt.startsWith("/")) console.log(s);
+				if (opened && !json && prompt.startsWith("/")) console.log(s);
 			},
 			delta: noop,
 			status: noop,
@@ -300,7 +323,17 @@ async function main() {
 		if (headless) {
 			process.once("SIGINT", () => engine.cancel());
 			const answer = await engine.submit(prompt);
-			if (answer !== undefined) console.log(answer);
+			if (json)
+				console.log(
+					JSON.stringify({
+						answer: answer ?? null,
+						session: engine.id,
+						model,
+						tokens: engine.totals.tokens,
+						cost: engine.totals.cost,
+					}),
+				);
+			else if (answer !== undefined) console.log(answer);
 			await quit();
 		} else {
 			process.once("SIGTERM", () => void quit());
@@ -316,6 +349,8 @@ async function main() {
 	}
 }
 main().catch((e) => {
-	console.error("Rupture · " + (e instanceof Error ? e.message : String(e)));
+	const message = e instanceof Error ? e.message : String(e);
+	if (json) console.log(JSON.stringify({ error: message }));
+	console.error("Rupture · " + message);
 	process.exitCode = 1;
 });

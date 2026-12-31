@@ -4,10 +4,12 @@ import { Provider } from "../src/provider";
 const originalEnv = {
 	RUPTURE_BASE_URL: process.env.RUPTURE_BASE_URL,
 	RUPTURE_API_KEY: process.env.RUPTURE_API_KEY,
+	RUPTURE_FALLBACK_MODEL: process.env.RUPTURE_FALLBACK_MODEL,
 	OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
 	OPENAI_API_KEY: process.env.OPENAI_API_KEY,
 	ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
 	ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+	GROQ_API_KEY: process.env.GROQ_API_KEY,
 };
 const servers: ReturnType<typeof Bun.serve>[] = [];
 type CapturedRequest = {
@@ -526,5 +528,236 @@ describe("Provider", () => {
 		expect(hits).toBe(2);
 		expect(result.message.text).toBe("pi");
 		expect(result.stopReason).toBe("length");
+	});
+
+	test("rejects an unknown prefix and lists the known ones", async () => {
+		const error = await new Provider()
+			.stream(
+				"warp/core",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			)
+			.then(
+				() => null,
+				(rejection: Error) => rejection,
+			);
+		expect(error?.message).toContain('unknown model prefix "warp/"');
+		for (const prefix of [
+			"chatgpt",
+			"openai",
+			"anthropic",
+			"google",
+			"groq",
+			"deepseek",
+			"mistral",
+			"xai",
+			"cerebras",
+			"openrouter",
+			"compatible",
+			"mock",
+		])
+			expect(error?.message).toContain(prefix);
+	});
+
+	test("names the missing key env var for a mapped prefix", async () => {
+		delete process.env.GROQ_API_KEY;
+		await expect(
+			new Provider().stream(
+				"groq/gpt-oss-120b",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			),
+		).rejects.toThrow(/set GROQ_API_KEY for groq\//);
+	});
+
+	test("lists a mapped provider in models() only when its key env is set", () => {
+		delete process.env.GROQ_API_KEY;
+		expect(new Provider().models().some((m) => m.startsWith("groq/"))).toBe(
+			false,
+		);
+		process.env.GROQ_API_KEY = "fake-groq-key";
+		expect(new Provider().models().some((m) => m.startsWith("groq/"))).toBe(
+			true,
+		);
+	});
+
+	test("strips #high from the compatible request and sends reasoning_effort", async () => {
+		let captured: CapturedRequest & { reasoning_effort?: string } = {};
+		server(async (request) => {
+			captured = await request.json();
+			return new Response(
+				'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		await new Provider().stream(
+			"compatible/local-model#high",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(captured.model).toBe("local-model");
+		expect(captured.reasoning_effort).toBe("high");
+	});
+
+	test("rejects an unknown reasoning-effort suffix", async () => {
+		await expect(
+			new Provider().stream(
+				"compatible/local-model#ultra",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			),
+		).rejects.toThrow(/unknown reasoning effort "#ultra"/);
+	});
+
+	test("forwards compatible reasoning_content deltas to onThinking", async () => {
+		server(
+			() =>
+				new Response(
+					[
+						'data: {"choices":[{"delta":{"reasoning_content":"mull "},"finish_reason":null}]}\n\n',
+						'data: {"choices":[{"delta":{"reasoning_content":"it over"},"finish_reason":null}]}\n\n',
+						'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}\n\n',
+						"data: [DONE]\n\n",
+					].join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const deltas: string[] = [];
+		const thinking: string[] = [];
+		const result = await new Provider().stream(
+			"compatible/local-model",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			(delta) => deltas.push(delta),
+			(chunk) => thinking.push(chunk),
+		);
+		expect(thinking).toEqual(["mull ", "it over"]);
+		expect(deltas).toEqual(["answer"]);
+		expect(result.message.text).toBe("answer");
+	});
+
+	test("falls back once after retries are exhausted and tags the result", async () => {
+		const hits: Record<string, number> = {};
+		server(async (request) => {
+			const body = (await request.json()) as { model: string };
+			hits[body.model] = (hits[body.model] ?? 0) + 1;
+			if (body.model === "primary-m")
+				return new Response("down", { status: 500 });
+			return new Response(
+				'data: {"choices":[{"delta":{"content":"rescued"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		process.env.RUPTURE_FALLBACK_MODEL = "compatible/fallback-m";
+		const result = await new Provider([], undefined, { baseDelayMs: 1 }).stream(
+			"compatible/primary-m",
+			"",
+			[{ role: "user", text: "x" }],
+			[],
+			new AbortController().signal,
+			() => {},
+		);
+		expect(hits["primary-m"]).toBe(3);
+		expect(hits["fallback-m"]).toBe(1);
+		expect(result.message.text).toBe("rescued");
+		expect(result.model).toBe("compatible/fallback-m");
+	});
+
+	test("appends the fallback failure to the original error", async () => {
+		let hits = 0;
+		server(() => {
+			hits++;
+			return new Response("down", { status: 500 });
+		});
+		process.env.RUPTURE_FALLBACK_MODEL = "compatible/fallback-m";
+		const error = await new Provider([], undefined, { baseDelayMs: 1 })
+			.stream(
+				"compatible/primary-m",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			)
+			.then(
+				() => null,
+				(rejection: Error) => rejection,
+			);
+		expect(hits).toBe(4);
+		expect(error?.message).toContain("compatible/primary-m");
+		expect(error?.message).toContain("retries exhausted");
+		expect(error?.message).toContain(
+			"(fallback compatible/fallback-m also failed)",
+		);
+	});
+
+	test("does not fall back on a 401", async () => {
+		let hits = 0;
+		server(() => {
+			hits++;
+			return new Response("denied", { status: 401 });
+		});
+		process.env.RUPTURE_FALLBACK_MODEL = "compatible/fallback-m";
+		const error = await new Provider()
+			.stream(
+				"compatible/primary-m",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				() => {},
+			)
+			.then(
+				() => null,
+				(rejection: Error) => rejection,
+			);
+		expect(hits).toBe(1);
+		expect(error?.message).toContain("HTTP 401");
+		expect(error?.message).not.toContain("fallback");
+	});
+
+	test("does not fall back after partial output", async () => {
+		const models: string[] = [];
+		server(async (request) => {
+			const body = (await request.json()) as { model: string };
+			models.push(body.model);
+			return new Response(
+				'data: {"choices":[{"delta":{"content":"part"},"finish_reason":null}]}\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		process.env.RUPTURE_FALLBACK_MODEL = "compatible/fallback-m";
+		const deltas: string[] = [];
+		const error = await new Provider([], undefined, { baseDelayMs: 1 })
+			.stream(
+				"compatible/primary-m",
+				"",
+				[{ role: "user", text: "x" }],
+				[],
+				new AbortController().signal,
+				(delta) => deltas.push(delta),
+			)
+			.then(
+				() => null,
+				(rejection: Error) => rejection,
+			);
+		expect(deltas).toEqual(["part"]);
+		expect(models).toEqual(["primary-m"]);
+		expect(error?.message).toContain("ended before completion");
+		expect(error?.message).not.toContain("fallback");
 	});
 });

@@ -89,10 +89,35 @@ claude_status() {
 	fi
 }
 
+build_image() {
+	docker "${compose[@]}" build rupture || die 'Failed to build Rupture.'
+}
+
+package_version() {
+	sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$script_dir/package.json" | head -n 1
+}
+
+# Updates the Rupture installation itself, so it always runs in the script's own directory.
+if [ "${1-}" = 'update' ]; then
+	[ $# -eq 1 ] || die 'Use rupture update with no extra arguments.'
+	git -C "$script_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+		|| die "The install directory $script_dir is not a git clone. Update manually."
+	if [ -n "$(git -C "$script_dir" status --porcelain)" ]; then
+		die "The install directory $script_dir has local changes. Update manually."
+	fi
+	printf 'Current: Rupture %s (%s)\n' "$(package_version)" "$(git -C "$script_dir" rev-parse --short HEAD)"
+	git -C "$script_dir" pull --ff-only || die 'git pull --ff-only failed. Resolve manually in the install directory.'
+	printf 'Updated: Rupture %s (%s)\n' "$(package_version)" "$(git -C "$script_dir" rev-parse --short HEAD)"
+	docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 || die 'Start Docker with Linux containers first.'
+	build_image
+	exit 0
+fi
+
 if [ $# -eq 1 ] && { [ "$1" = '--help' ] || [ "$1" = '-h' ]; }; then
 	cat <<'EOF'
 rupture [--resume] [--model provider/id] [--print] [prompt]
 rupture doctor
+rupture update                     Pull the latest Rupture and rebuild the image
 rupture login [chatgpt] [--new]    Continue with ChatGPT for Rupture
 rupture login status               Check Rupture and Claude Code
 rupture logout                     Sign out of ChatGPT in Rupture
@@ -116,7 +141,7 @@ trap cleanup EXIT
 mkdir -p "$RUPTURE_DATA"
 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 || die 'Start Docker with Linux containers first.'
 if ! docker image inspect rupture:local --format '{{.Id}}' >/dev/null 2>&1 || [ "${RUPTURE_REBUILD-}" = '1' ]; then
-	docker "${compose[@]}" build rupture || die 'Failed to build Rupture.'
+	build_image
 fi
 docker volume create rupture-chatgpt-v1 >/dev/null || die 'Cannot open the Rupture account store.'
 

@@ -1,12 +1,20 @@
 import { planStatus } from "./subscription";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	statSync,
+} from "node:fs";
 import { Permissions, type Mode } from "./permissions";
 import { Checkpoints } from "./checkpoints";
 import { Core, type Role } from "./core";
+import { Log } from "./log";
 import { Sessions, instructions } from "./session";
 import { Provider, type Tool, type Msg, type Call } from "./provider";
-import { Integrations, type Config } from "./integrations";
+import { Integrations, type Config, type NativeTool } from "./integrations";
+import { fetchPage } from "./web";
 import { Tools, fileTools } from "./tools";
 import { Worktree, preview } from "./worktrees";
 import { remote } from "./remote";
@@ -65,13 +73,28 @@ const allTools = [
 		["action", "path"],
 	),
 ];
+const webTool = tool(
+	"web",
+	"Fetch a public web page (http/https) and return readable text. Not for local/private addresses.",
+	{ url: str, maxChars: { type: "integer" } },
+	["url"],
+);
 const help =
-	"/login · /auth · /logout · /new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /mode [plan|ask|auto-edit|full-auto] · /permissions [allow|deny|remove <rule>] · /undo · /rewind [n] · /agents · /diff · /mcp [server] · /lsp [action path line column] · /settings · /help · /quit";
+	"/login · /auth · /logout · /new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /mode [plan|ask|auto-edit|full-auto] · /permissions [allow|deny|remove <rule>] · /undo · /rewind [n] · /agents · /focus [job-id] · /usage · /diff · /mcp [server] · /lsp [action path line column] · /settings · /help · /quit";
 const MODES: readonly string[] = ["plan", "ask", "auto-edit", "full-auto"];
 const MENTION = /(^|\s)@([\w.\\/:-]+)/g;
 const ATTACH_FILE_CAP = 256 * 1024;
 const ATTACH_TOTAL_CAP = 200_000;
 const ruleFor = (action: string) => {
+	if (action.startsWith("web:")) {
+		const raw = action.slice(4);
+		try {
+			const u = new URL(raw);
+			return "web:" + (u.protocol + "//" + u.host).toLowerCase() + "/*";
+		} catch {
+			return "web:" + raw + " *";
+		}
+	}
 	if (!action.startsWith("bash:")) return action;
 	const words = action.slice(5).trim().split(/\s+/).slice(0, 2);
 	return "bash:" + words.join(" ") + " *";
@@ -86,6 +109,23 @@ type Job = {
 };
 type Agent = { id: string; role: Role; core: Core; slot?: string };
 type Result = { message: Msg; tokens: number; cost: number };
+type TEntry = {
+	time: string;
+	event: string;
+	role: string;
+	name?: string;
+	calls?: string[];
+	text: string;
+};
+type Transcript = {
+	role: Role;
+	started: string;
+	state: string;
+	file: string;
+	entries: TEntry[];
+};
+const JOB_ID = /^[a-z]+-\d+$/;
+const TRANSCRIPT_CAP = 500;
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const asText = (v: unknown) => {
 	if (typeof v !== "string" || !v.trim()) throw Error("Expected nonempty text");
@@ -114,12 +154,20 @@ export class Engine {
 	private env = "";
 	private cost = 0;
 	private tokens = 0;
+	get totals() {
+		return { tokens: this.tokens, cost: this.cost };
+	}
 	private sequence = 0;
 	private system: string;
 	private permissions: Permissions;
 	private checkpoints: Checkpoints;
 	private modeOrigin: string;
 	private checkpointWarned = false;
+	private log = new Log("", "", false);
+	private native: NativeTool[] = [];
+	private transcripts = new Map<string, Transcript>();
+	private rounds = 0;
+	private fallbackNoticed = false;
 	constructor(
 		private root: string,
 		private home: string,
@@ -172,6 +220,7 @@ export class Engine {
 				this.permissions.mode = "full-auto";
 				const byRule = this.permissions.decide(action) === "deny";
 				this.permissions.mode = mode;
+				this.log.info("permission denied", { action, mode, rule: byRule });
 				this.ui.log(
 					byRule
 						? "Denied by permission rule · " + action
@@ -216,7 +265,12 @@ export class Engine {
 		const current = id ?? this.sessions.create();
 		const records = this.sessions.load(current);
 		this.env = await this.environment();
-		const core = new Core(current, "main");
+		this.log = new Log(
+			join(this.home, "logs"),
+			current,
+			process.env.RUPTURE_DEBUG === "1",
+		);
+		const core = new Core(current, "main", "main", this.log.child("core:main"));
 		this.cost = 0;
 		this.tokens = 0;
 		this.todos = [];
@@ -254,6 +308,17 @@ export class Engine {
 		this.main?.core.close();
 		this.id = current;
 		this.main = { id: "main", core, role: "main" };
+		this.transcripts.clear();
+		try {
+			this.native = await this.io.nativeTools(
+				(s) => this.permissions.decide("mcp:" + s) === "allow",
+			);
+		} catch (e) {
+			this.native = [];
+			this.log.error("native mcp failed", { error: reason(e) });
+			this.ui.log("**Notice** · Native MCP tools unavailable: " + reason(e));
+		}
+		for (const w of this.io.nativeWarnings()) this.log.warn("mcp " + w);
 		this.ui.reset?.(
 			records.filter((e) => e.type === "user").map((e) => e.message.text),
 		);
@@ -272,7 +337,28 @@ export class Engine {
 		});
 		if (a.role === "main")
 			this.sessions.append(this.id, { type: event, time: now(), message });
+		else this.jot(a.id, event, message);
 		return next;
+	}
+	private jot(id: string, event: string, m: Msg) {
+		const t = this.transcripts.get(id);
+		if (!t) return;
+		const entry: TEntry = {
+			time: now(),
+			event,
+			role: m.role,
+			...(m.name ? { name: m.name } : {}),
+			...(m.calls?.length ? { calls: m.calls.map((c) => c.name) } : {}),
+			text: m.text.slice(0, 4000),
+		};
+		t.entries.push(entry);
+		if (t.entries.length > TRANSCRIPT_CAP) t.entries.shift();
+		try {
+			mkdirSync(join(this.home, "transcripts"), { recursive: true });
+			appendFileSync(t.file, JSON.stringify(entry) + "\n");
+		} catch {
+			// Transcript persistence is best-effort; never fail the loop.
+		}
 	}
 	private usage(result: Result, main: boolean) {
 		this.cost += result.cost || 0;
@@ -288,6 +374,9 @@ export class Engine {
 	private async compact(a: Agent) {
 		const history = await streamContext(a.core);
 		if (!history.length) return;
+		const before = Math.ceil(
+			history.reduce((n, m) => n + (m.text?.length ?? 0), 0) / 3,
+		);
 		// Keep the last two user turns verbatim; summarize only what precedes
 		// them. When fewer than two prior turns exist the whole history is
 		// summarized, so compaction always shrinks and cannot loop.
@@ -320,46 +409,95 @@ export class Engine {
 			size += m.text.length;
 		}
 		this.usage({ ...result, tokens: Math.ceil(size / 3) }, a.role === "main");
+		this.log.info("compact", {
+			agent: a.id,
+			before,
+			after: Math.ceil(size / 3),
+		});
 	}
 	private async loop(a: Agent, prompt: string) {
 		const { core, role } = a,
 			main = role === "main",
 			signal = this.abort.signal;
+		const log = this.log.child(a.id);
 		const tools: Tool[] = [];
 		for (const t of allTools)
 			if ((await core.send("permit", { name: t.name })) !== "deny")
 				tools.push(t);
+		if (main && (await core.send("permit", { name: "mcp" })) !== "deny") {
+			tools.push(webTool);
+			for (const n of this.native)
+				tools.push({
+					name: n.name,
+					description: n.description,
+					parameters: n.parameters as Record<string, unknown>,
+				});
+		}
 		let next = await this.record(a, "user", { role: "user", text: prompt });
 		let last = "";
 		while (next === "model") {
 			signal.throwIfAborted();
+			if (main) this.rounds++;
 			const mode = this.permissions.mode;
 			if (main)
 				this.ui.status(
 					"Thinking · " + this.model + (mode === "ask" ? "" : " · " + mode),
 				);
 			let emitted = false;
-			const result = await this.provider.stream(
-				this.model,
-				this.system +
-					"\n" +
-					this.env +
-					"\nYour role: " +
-					role +
-					(mode === "plan"
-						? "\nMode: plan — read and analyze only; file writes, shell and merges are denied. Propose changes as text."
-						: ""),
-				await streamContext(core),
-				tools,
-				signal,
-				(chunk) => {
-					if (main) {
-						this.ui.delta(chunk);
-						emitted = true;
-					}
-				},
-			);
+			let thought = "";
+			let thoughtAt = 0;
+			const result = await this.provider
+				.stream(
+					this.model,
+					this.system +
+						"\n" +
+						this.env +
+						"\nYour role: " +
+						role +
+						(mode === "plan"
+							? "\nMode: plan — read and analyze only; file writes, shell and merges are denied. Propose changes as text."
+							: ""),
+					await streamContext(core),
+					tools,
+					signal,
+					(chunk) => {
+						if (main) {
+							this.ui.delta(chunk);
+							emitted = true;
+						}
+					},
+					main
+						? (chunk) => {
+								thought = (thought + chunk).slice(-240);
+								const at = Date.now();
+								if (at - thoughtAt < 400) return;
+								thoughtAt = at;
+								this.ui.status(
+									"Reasoning · " +
+										thought.replace(/\s+/g, " ").trim().slice(-60),
+								);
+							}
+						: undefined,
+				)
+				.catch((e) => {
+					log.error("provider failed", {
+						model: this.model,
+						error: reason(e),
+					});
+					throw e;
+				});
 			signal.throwIfAborted();
+			if (result.model) {
+				log.warn("fallback answered", { model: result.model });
+				if (!this.fallbackNoticed) {
+					this.fallbackNoticed = true;
+					this.ui.log(
+						"**Notice** · Fallback model " +
+							result.model +
+							" answered (primary failed).",
+					);
+				}
+			}
 			const { message } = result;
 			last = message.text;
 			if (main && !emitted && last) this.ui.log(last);
@@ -374,6 +512,10 @@ export class Engine {
 				if (next !== "tool")
 					throw Error("Core did not authorize tool dispatch");
 				let text: string;
+				const hint = String(
+					call.args?.path ?? call.args?.server ?? call.args?.url ?? "",
+				);
+				const begun = Date.now();
 				try {
 					signal.throwIfAborted();
 					if (main)
@@ -381,8 +523,21 @@ export class Engine {
 							"**Tool** · " + call.name + " " + String(call.args?.path ?? ""),
 						);
 					text = await this.invoke(a, call);
+					log.debug("tool", {
+						name: call.name,
+						action: hint,
+						ms: Date.now() - begun,
+						ok: true,
+					});
 				} catch (e) {
 					text = "Error: " + reason(e);
+					log.debug("tool", {
+						name: call.name,
+						action: hint,
+						ms: Date.now() - begun,
+						ok: false,
+						error: reason(e),
+					});
 				}
 				if (main)
 					this.ui.log(
@@ -435,9 +590,29 @@ export class Engine {
 	}
 	private async invoke(a: Agent, { name, args }: Call): Promise<string> {
 		const signal = this.abort.signal;
-		const allowed = await a.core.send("permit", { name });
+		const native =
+			a.role === "main"
+				? this.native.find((t) => t.name === name)
+				: undefined;
+		// The Blood table only knows built-in names: native MCP tools and the
+		// web tool are permitted under "mcp".
+		const allowed = await a.core.send("permit", {
+			name: native || name === "web" ? "mcp" : name,
+		});
 		if (allowed === "deny" || !args || typeof args !== "object")
 			throw Error("Tool denied");
+		if (native) {
+			// Allowed by construction, but a deny rule added mid-session via
+			// /permissions must take effect at the next call.
+			if (
+				!(await this.confirm(
+					"Invoke MCP tool?\n" + name + " " + JSON.stringify(args).slice(0, 2000),
+					"mcp:" + native.server,
+				))
+			)
+				return "Declined";
+			return native.call(args, signal);
+		}
 		if (fileTools.some((t) => t.name === name)) {
 			if (
 				name === "edit" &&
@@ -498,6 +673,29 @@ export class Engine {
 					signal,
 				);
 			}
+			case "web": {
+				if (a.role !== "main") throw Error("Tool denied");
+				const url = asText(args.url);
+				if (!(await this.confirm("Fetch " + url, "web:" + url)))
+					return "Declined";
+				const page = await fetchPage(url, {
+					timeoutMs: 20_000,
+					...(typeof args.maxChars === "number" &&
+					Number.isSafeInteger(args.maxChars) &&
+					args.maxChars > 0
+						? { maxChars: args.maxChars }
+						: {}),
+				});
+				return (
+					(page.title ?? "") +
+					"\n" +
+					page.url +
+					" (" +
+					page.status +
+					")\n\n" +
+					page.text
+				);
+			}
 			default:
 				throw Error("Unknown tool");
 		}
@@ -520,9 +718,16 @@ export class Engine {
 			ready: Promise.resolve(""),
 		};
 		this.jobs.push(job);
+		this.transcripts.set(id, {
+			role,
+			started: now(),
+			state: "running",
+			file: join(this.home, "transcripts", this.id + "-" + id + ".jsonl"),
+			entries: [],
+		});
 		this.metrics();
 		job.ready = (async () => {
-			const core = new Core(this.id, role, id);
+			const core = new Core(this.id, role, id, this.log.child("core:" + id));
 			try {
 				if (role === "worker") {
 					if (!existsSync(join(slot, ".rupture-worker.sock")))
@@ -545,6 +750,8 @@ export class Engine {
 				return reason(e);
 			} finally {
 				core.close();
+				const t = this.transcripts.get(id);
+				if (t) t.state = job.state;
 				this.metrics();
 			}
 		})();
@@ -791,6 +998,78 @@ export class Engine {
 					return this.ui.log("File rewind failed: " + reason(e));
 				}
 			}
+			case "/usage": {
+				const mode = this.permissions.mode;
+				const lines = [
+					"Model · " + this.model + (mode === "ask" ? "" : " · " + mode),
+					"Tokens · " + this.tokens + " · Cost · $" + this.cost.toFixed(4),
+					"Context · ~" +
+						this.tokens +
+						" / " +
+						this.provider.limit(this.model) +
+						" tokens",
+					"Queued · " + this.queue.length + " · Jobs · " + this.jobs.length,
+				];
+				if (this.log.path) lines.push("Log · " + this.log.path);
+				if (this.model.startsWith("chatgpt/"))
+					try {
+						const s = await planStatus();
+						lines.push(
+							"Account · " + [s.state, s.label].filter(Boolean).join(" · "),
+						);
+					} catch {
+						lines.push("Account · unavailable");
+					}
+				return this.ui.log(lines.join("\n"));
+			}
+			case "/focus": {
+				if (!arg) {
+					const rows = [...this.transcripts].map(
+						([id, t]) =>
+							id +
+							" · " +
+							(this.jobs.find((j) => j.id === id)?.state ?? t.state),
+					);
+					return this.ui.log(rows.join("\n") || "No subagent transcripts");
+				}
+				if (!JOB_ID.test(arg)) throw Error("Invalid job id");
+				const t = this.transcripts.get(arg);
+				let entries = t?.entries;
+				if (!entries) {
+					try {
+						entries = readFileSync(
+							join(this.home, "transcripts", this.id + "-" + arg + ".jsonl"),
+							"utf8",
+						)
+							.split("\n")
+							.filter(Boolean)
+							.flatMap((l) => {
+								try {
+									return [JSON.parse(l) as TEntry];
+								} catch {
+									return [];
+								}
+							});
+					} catch {
+						throw Error("No transcript for " + arg);
+					}
+				}
+				const row = (e: TEntry) =>
+					"[" +
+					e.event +
+					(e.name ? " · " + e.name : "") +
+					"] " +
+					String(e.text ?? "")
+						.replaceAll("\n", " ")
+						.slice(0, 200) +
+					(e.calls?.length ? " → " + e.calls.join(", ") : "");
+				return this.ui.log(
+					arg +
+						(t ? " · " + t.role + " · " + t.state : "") +
+						"\n" +
+						entries.slice(-40).map(row).join("\n"),
+				);
+			}
 			case "/settings":
 				return this.ui.log(
 					"Workspace · " +
@@ -809,6 +1088,7 @@ export class Engine {
 		if (this.busy)
 			return new Promise((resolve, reject) => {
 				this.queue.push({ input, resolve, reject });
+				this.log.debug("queue enqueue", { depth: this.queue.length });
 				this.ui.status(
 					this.queue.length +
 						" prompt" +
@@ -859,11 +1139,15 @@ export class Engine {
 		this.busy = true;
 		this.abort = new AbortController();
 		this.metrics();
+		const begun = Date.now();
 		try {
 			if (input.startsWith("/")) {
 				await this.command(input);
 				return;
 			}
+			this.rounds = 0;
+			this.fallbackNoticed = false;
+			this.log.info("turn start", { prompt: input.slice(0, 100) });
 			if (this.checkpoints.enabled)
 				try {
 					await this.checkpoints.save(
@@ -888,8 +1172,16 @@ export class Engine {
 					text: "Subagent report: " + reports,
 				});
 			}
+			this.log.info("turn end", {
+				ms: Date.now() - begun,
+				rounds: this.rounds,
+			});
 			return answer;
 		} catch (e) {
+			this.log.warn("turn failed", {
+				ms: Date.now() - begun,
+				error: reason(e),
+			});
 			this.abort.abort();
 			if (this.jobs.length) await this.collect();
 			await this.main.core.send("cancel").catch(() => {});
@@ -898,8 +1190,10 @@ export class Engine {
 			this.busy = false;
 			this.metrics();
 			const next = this.queue.shift();
-			if (next) this.turn(next.input).then(next.resolve, next.reject);
-			else this.ui.status("Ready · " + this.model);
+			if (next) {
+				this.log.debug("queue drain", { depth: this.queue.length });
+				this.turn(next.input).then(next.resolve, next.reject);
+			} else this.ui.status("Ready · " + this.model);
 		}
 	}
 	cancel() {

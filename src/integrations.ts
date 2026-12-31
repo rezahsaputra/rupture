@@ -13,6 +13,7 @@ export type Config = {
 			command?: string;
 			args?: string[];
 			url?: string;
+			headers?: Record<string, string>;
 			env?: Record<string, string>;
 		}
 	>;
@@ -84,6 +85,40 @@ const safeEnv = (
 };
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 const json = (value: unknown) => JSON.stringify(value, null, 2);
+const connectionError = (e: unknown) =>
+	/closed|connection|transport|socket|refused|unable to connect|fetch failed/i.test(
+		`${String(e)} ${(e as { code?: unknown })?.code ?? ""}`,
+	);
+/** Expands ${ENV_NAME} placeholders in header values. Errors name only the
+ * server, header, and variable — never a header value. */
+const expandHeaders = (
+	server: string,
+	headers: Record<string, string>,
+): Record<string, string> => {
+	const out: Record<string, string> = {};
+	for (const [key, raw] of Object.entries(headers))
+		out[key] = raw.replace(
+			/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
+			(_match, env: string) => {
+				const value = process.env[env];
+				if (value === undefined)
+					throw new Error(
+						`MCP server ${server}: header ${key} references undefined environment variable ${env}`,
+					);
+				return value;
+			},
+		);
+	return out;
+};
+
+/** One MCP tool exposed natively to the model (name-spaced per server). */
+export type NativeTool = {
+	name: string;
+	description: string;
+	parameters: unknown;
+	server: string;
+	call: (args: unknown, signal?: AbortSignal) => Promise<string>;
+};
 
 /** Workspace-scoped MCP and language-server integrations. */
 export class Integrations {
@@ -99,6 +134,11 @@ export class Integrations {
 	private readonly lspSessions = new Map<string, LspSession>();
 	private readonly starting = new Map<string, Promise<LspSession>>();
 	private readonly errors = new Map<string, string>();
+	private readonly native = new Map<
+		string,
+		{ client: Client; tools: NativeTool[] }
+	>();
+	private readonly warnings: string[] = [];
 
 	constructor(
 		root: string,
@@ -120,10 +160,7 @@ export class Integrations {
 		if (!cfg) throw new Error(`Unknown MCP server: ${args.server}`);
 		if (!cfg.url && !cfg.command)
 			throw new Error(`MCP server ${args.server} needs command or url`);
-		await this.ensureApproval(
-			`MCP server “${args.server}” (${cfg.url ?? [cfg.command, ...(cfg.args ?? [])].join(" ")})`,
-			`mcp:${args.server}`,
-		);
+		await this.ensureApproval(mcpLabel(args.server, cfg), `mcp:${args.server}`);
 		let client = this.clients.get(args.server);
 		if (!client) client = await this.connectMcp(args.server, cfg, signal);
 		try {
@@ -143,8 +180,7 @@ export class Integrations {
 			);
 			return json(result);
 		} catch (e) {
-			if (/closed|connection|transport|socket/i.test(String(e)))
-				await this.dropMcp(args.server);
+			if (connectionError(e)) await this.dropMcp(args.server);
 			throw e;
 		}
 	}
@@ -157,7 +193,11 @@ export class Integrations {
 		const client = new Client({ name: "rupture", version: "1.0.0" });
 		try {
 			const transport = cfg.url
-				? new StreamableHTTPClientTransport(new URL(cfg.url))
+				? new StreamableHTTPClientTransport(new URL(cfg.url), {
+						requestInit: cfg.headers
+							? { headers: expandHeaders(name, cfg.headers) }
+							: undefined,
+					})
 				: new StdioClientTransport({
 						command: cfg.command!,
 						args: cfg.args ?? [],
@@ -178,7 +218,106 @@ export class Integrations {
 	private async dropMcp(name: string): Promise<void> {
 		const c = this.clients.get(name);
 		this.clients.delete(name);
+		this.native.delete(name);
 		if (c) await c.close().catch(() => {});
+	}
+
+	/** Exposes each allowed server's tools as model-native tools. The caller's
+	 * predicate is the authorization: no approval prompt. Live connections are
+	 * reused across calls; after a connection drops its call() closures reject
+	 * (re-list to reconnect — call() itself never auto-reconnects). Per-server
+	 * failures are skipped and recorded in nativeWarnings(). */
+	async nativeTools(
+		allowed: (server: string) => boolean,
+	): Promise<NativeTool[]> {
+		this.warnings.length = 0;
+		const out: NativeTool[] = [];
+		const used = new Set<string>();
+		for (const [name, cached] of this.native)
+			if (this.clients.get(name) === cached.client)
+				for (const tool of cached.tools) used.add(tool.name);
+			else this.native.delete(name);
+		for (const [name, cfg] of Object.entries(this.mcpConfig)) {
+			if (!allowed(name)) continue;
+			const cached = this.native.get(name);
+			if (cached) {
+				out.push(...cached.tools);
+				continue;
+			}
+			try {
+				if (!cfg.url && !cfg.command) throw new Error("needs command or url");
+				this.approved.add(mcpLabel(name, cfg));
+				const signal = new AbortController().signal;
+				const client =
+					this.clients.get(name) ?? (await this.connectMcp(name, cfg, signal));
+				const listed = await client.listTools(undefined, {
+					signal,
+					timeout: TIMEOUT,
+				});
+				const tools = listed.tools.map((t) =>
+					this.nativeTool(
+						name,
+						client,
+						t.name,
+						t.description,
+						t.inputSchema,
+						used,
+					),
+				);
+				this.native.set(name, { client, tools });
+				out.push(...tools);
+			} catch (e) {
+				this.warnings.push(
+					`MCP server ${name}: ${asError(e).message || String(e)}`,
+				);
+			}
+		}
+		return out;
+	}
+
+	nativeWarnings(): string[] {
+		return [...this.warnings];
+	}
+
+	private nativeTool(
+		server: string,
+		client: Client,
+		tool: string,
+		description: string | undefined,
+		schema: unknown,
+		used: Set<string>,
+	): NativeTool {
+		const base = `mcp__${server}__${tool}`.replace(/[^a-zA-Z0-9_]/g, "_");
+		let name = base;
+		for (let i = 2; used.has(name); i++) name = `${base}_${i}`;
+		used.add(name);
+		const label = `[${server}] ${description ?? ""}`.trimEnd();
+		return {
+			name,
+			description: label.length > 300 ? `${label.slice(0, 299)}…` : label,
+			parameters: schema ?? { type: "object", additionalProperties: true },
+			server,
+			call: async (args: unknown, signal?: AbortSignal) => {
+				signal?.throwIfAborted();
+				if (this.clients.get(server) !== client)
+					throw new Error(
+						`MCP server ${server} connection lost; list native tools again to reconnect`,
+					);
+				try {
+					const result = await client.callTool(
+						{
+							name: tool,
+							arguments: (args ?? {}) as Record<string, unknown>,
+						},
+						{ signal, timeout: TIMEOUT },
+					);
+					return json(result);
+				} catch (e) {
+					if (connectionError(e)) await this.dropMcp(server);
+					throw e;
+				}
+			},
+		};
 	}
 
 	private async ensureApproval(label: string, action: string): Promise<void> {
@@ -618,6 +757,7 @@ export class Integrations {
 			[...this.clients.values()].map((c) => c.close().catch(() => {})),
 		);
 		this.clients.clear();
+		this.native.clear();
 		await Promise.all(
 			[...this.lspSessions.values()].map(
 				(session) =>
@@ -658,6 +798,9 @@ export class Integrations {
 	}
 }
 
+function mcpLabel(name: string, cfg: McpConfig): string {
+	return `MCP server “${name}” (${cfg.url ?? [cfg.command, ...(cfg.args ?? [])].join(" ")})`;
+}
 function pathToUri(path: string): string {
 	return pathToFileURL(path).href.replace(
 		/^file:\/\/\/([a-z])%3A/i,
