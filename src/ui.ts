@@ -403,6 +403,11 @@ export async function startUI(
 		"/settings",
 		"/quit",
 		"/exit",
+		"/commands",
+		"/init",
+		"/spawn",
+		"/parallel",
+		"/stop",
 	];
 	const slashMatches = (): string[] => {
 		const text = editor.plainText;

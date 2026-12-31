@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import { Permissions, type Mode } from "./permissions";
 import { Checkpoints } from "./checkpoints";
+import { expandCommand, loadCommands } from "./commands";
+import { Hooks, type HookEvent } from "./hooks";
 import { Core, type Role } from "./core";
 import { Log } from "./log";
 import { Sessions, instructions } from "./session";
@@ -80,7 +82,9 @@ const webTool = tool(
 	["url"],
 );
 const help =
-	"/login · /auth · /logout · /new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /mode [plan|ask|auto-edit|full-auto] · /permissions [allow|deny|remove <rule>] · /undo · /rewind [n] · /agents · /focus [job-id] · /usage · /diff · /mcp [server] · /lsp [action path line column] · /settings · /help · /quit";
+	"/login · /auth · /logout · /new · /sessions · /resume [id] · /branch · /export · /compact · /model [id] · /mode [plan|ask|auto-edit|full-auto] · /permissions [allow|deny|remove <rule>] · /undo · /rewind [n] · /agents · /focus [job-id] · /usage · /diff · /mcp [server] · /lsp [action path line column] · /commands · /init · /spawn <role> <prompt> · /parallel · /stop [job] · /settings · /help · /quit";
+const INIT_PROMPT =
+	"Analyze this repository: structure, build and test commands, conventions, and entry points. Write a concise AGENTS.md at the repository root — update the existing one instead if present. Keep it under about 60 lines, and verify commands against package.json and README before writing.";
 const MODES: readonly string[] = ["plan", "ask", "auto-edit", "full-auto"];
 const MENTION = /(^|\s)@([\w.\\/:-]+)/g;
 const ATTACH_FILE_CAP = 256 * 1024;
@@ -103,6 +107,8 @@ type Job = {
 	id: string;
 	slot: string;
 	state: string;
+	user: boolean;
+	halt: () => void;
 	tree?: Worktree;
 	ready: Promise<string>;
 	prepared: boolean;
@@ -164,6 +170,7 @@ export class Engine {
 	private modeOrigin: string;
 	private checkpointWarned = false;
 	private log = new Log("", "", false);
+	private hooks: Hooks;
 	private native: NativeTool[] = [];
 	private transcripts = new Map<string, Transcript>();
 	private rounds = 0;
@@ -181,6 +188,7 @@ export class Engine {
 		this.sessions = new Sessions(home, workspaceId);
 		this.permissions = new Permissions(root, home);
 		this.checkpoints = new Checkpoints(root);
+		this.hooks = new Hooks(root, home);
 		this.modeOrigin = mode
 			? "--mode"
 			: this.permissions.mode !== "ask"
@@ -238,6 +246,37 @@ export class Engine {
 		const ok = await this.ui.ask(q, true);
 		return ok === "yes" && !this.abort.signal.aborted;
 	};
+	// The action string a hook sees matches what confirm() would get; tools
+	// that never ask are passed under their own name.
+	private hookAction(name: string, args?: Call["args"]): string {
+		const a = args ?? {};
+		if (name === "bash") return "bash:" + String(a.command ?? "");
+		if (name === "web") return "web:" + String(a.url ?? "");
+		if (name === "mcp") return "mcp:" + String(a.server ?? "");
+		const native = this.native.find((t) => t.name === name);
+		return native ? "mcp:" + native.server : name;
+	}
+	// Hooks never crash a turn: failures are logged and the results returned so
+	// preTool callers can honor block.
+	private async runHooks(
+		event: HookEvent,
+		payload: { action?: string; detail?: string },
+	) {
+		if (!this.hooks.has(event)) return [];
+		try {
+			const results = await this.hooks.run(event, payload);
+			for (const r of results)
+				if (!r.ok)
+					this.log.warn("hook " + event, {
+						command: r.command,
+						output: r.output.slice(0, 200),
+					});
+			return results;
+		} catch (e) {
+			this.log.warn("hook " + event + " crashed", { error: reason(e) });
+			return [];
+		}
+	}
 	private async environment() {
 		const git = async (...args: string[]) => {
 			try {
@@ -270,6 +309,7 @@ export class Engine {
 			current,
 			process.env.RUPTURE_DEBUG === "1",
 		);
+		this.hooks = new Hooks(this.root, this.home);
 		const core = new Core(current, "main", "main", this.log.child("core:main"));
 		this.cost = 0;
 		this.tokens = 0;
@@ -415,10 +455,9 @@ export class Engine {
 			after: Math.ceil(size / 3),
 		});
 	}
-	private async loop(a: Agent, prompt: string) {
+	private async loop(a: Agent, prompt: string, signal = this.abort.signal) {
 		const { core, role } = a,
-			main = role === "main",
-			signal = this.abort.signal;
+			main = role === "main";
 		const log = this.log.child(a.id);
 		const tools: Tool[] = [];
 		for (const t of allTools)
@@ -522,7 +561,7 @@ export class Engine {
 						this.ui.log(
 							"**Tool** · " + call.name + " " + String(call.args?.path ?? ""),
 						);
-					text = await this.invoke(a, call);
+					text = await this.invoke(a, call, signal);
 					log.debug("tool", {
 						name: call.name,
 						action: hint,
@@ -539,6 +578,11 @@ export class Engine {
 						error: reason(e),
 					});
 				}
+				if (main)
+					await this.runHooks("postTool", {
+						action: this.hookAction(call.name, call.args),
+						detail: text.slice(0, 500),
+					});
 				if (main)
 					this.ui.log(
 						"    " +
@@ -588,8 +632,11 @@ export class Engine {
 			(p) => this.io.changed(p),
 		);
 	}
-	private async invoke(a: Agent, { name, args }: Call): Promise<string> {
-		const signal = this.abort.signal;
+	private async invoke(
+		a: Agent,
+		{ name, args }: Call,
+		signal = this.abort.signal,
+	): Promise<string> {
 		const native =
 			a.role === "main"
 				? this.native.find((t) => t.name === name)
@@ -601,6 +648,18 @@ export class Engine {
 		});
 		if (allowed === "deny" || !args || typeof args !== "object")
 			throw Error("Tool denied");
+		if (a.role === "main")
+			for (const r of await this.runHooks("preTool", {
+				action: this.hookAction(name, args),
+				detail: String(args.path ?? args.command ?? args.url ?? "").slice(
+					0,
+					200,
+				),
+			}))
+				if (r.block)
+					throw Error(
+						"Blocked by preTool hook: " + r.output.slice(-200).trim(),
+					);
 		if (native) {
 			// Allowed by construction, but a deny rule added mid-session via
 			// /permissions must take effect at the next call.
@@ -700,20 +759,34 @@ export class Engine {
 				throw Error("Unknown tool");
 		}
 	}
-	private async start(role: Role, prompt: string) {
+	private async start(role: Role, prompt: string, user = false) {
 		if (!["explorer", "worker", "reviewer"].includes(role))
 			throw Error("Invalid role");
 		if ((await this.main.core.send("acquire")) !== "allow")
 			throw Error("Three agents active. Call wait first.");
 		const id = role + "-" + ++this.sequence;
-		const slot = join(
-			process.env.RUPTURE_SLOTS ?? "/slots",
-			String(this.jobs.length + 1),
-		);
+		// Lowest slot not held by a live job: user jobs outlive the turn, so
+		// numbering can no longer be jobs.length + 1.
+		const base = process.env.RUPTURE_SLOTS ?? "/slots";
+		const used = new Set(this.jobs.map((j) => j.slot));
+		let slot = join(base, "1");
+		for (let n = 2; used.has(slot); n++) slot = join(base, String(n));
+		const control = new AbortController();
+		if (!user) {
+			// Model-spawned jobs keep sharing the turn's cancellation.
+			const parent = this.abort.signal;
+			if (parent.aborted) control.abort();
+			else
+				parent.addEventListener("abort", () => control.abort(), {
+					once: true,
+				});
+		}
 		const job: Job = {
 			id,
 			slot,
 			state: "running",
+			user,
+			halt: () => control.abort(),
 			prepared: false,
 			ready: Promise.resolve(""),
 		};
@@ -742,6 +815,7 @@ export class Engine {
 				const result = await this.loop(
 					{ id, role, core, slot: job.tree ? slot : undefined },
 					prompt,
+					control.signal,
 				);
 				job.state = "ready";
 				return result;
@@ -755,51 +829,88 @@ export class Engine {
 				this.metrics();
 			}
 		})();
-		return id + " started. Call wait to review results.";
+		if (user) void job.ready.then(() => this.harvest());
+		return id + " started." + (user ? "" : " Call wait to review results.");
 	}
+	// The wait tool's path: model-spawned jobs only. User-spawned jobs are
+	// gathered by harvest() when the engine goes idle.
 	private async collect() {
+		const due = this.jobs.filter((j) => !j.user);
 		const reports: string[] = [];
-		await Promise.all(this.jobs.map((j) => j.ready));
-		for (const job of this.jobs) {
-			let text = job.id + " " + job.state + ": " + (await job.ready);
-			try {
-				if (
-					job.tree &&
-					job.prepared &&
-					job.state === "ready" &&
-					!this.abort.signal.aborted
-				) {
-					const patch = await job.tree.patch();
-					if (patch) {
-						const diff = preview(patch);
-						this.ui.diff(diff);
-						if (
-							(await this.main.core.send("permit", { name: "merge" })) ===
-								"ask" &&
-							(await this.confirm(
-								"Apply changes from " + job.id + "?\n" + diff,
-								"merge",
-							))
-						) {
-							const written = await job.tree.apply(patch);
-							for (const path of written)
-								await this.io.changed(path).catch(() => {});
-							text += "\nChanges applied.";
-						} else text += "\nChanges declined.";
-					}
-				}
-			} catch (e) {
-				text += "\nMerge failed: " + reason(e);
-			} finally {
-				if (job.prepared)
-					await job.tree?.clean().catch((e) => this.ui.log(reason(e)));
-				await this.main.core.send("release");
-			}
-			reports.push(text);
-		}
-		this.jobs = [];
+		await Promise.all(due.map((j) => j.ready));
+		for (const job of due) reports.push(await this.settle(job));
+		this.jobs = this.jobs.filter((j) => j.user);
 		this.metrics();
 		return reports.join("\n") || "No active agents";
+	}
+	// Review one finished job: worker patches go through the merge confirm,
+	// then the slot is released whatever happened.
+	private async settle(job: Job) {
+		let text = job.id + " " + job.state + ": " + (await job.ready);
+		try {
+			if (
+				job.tree &&
+				job.prepared &&
+				job.state === "ready" &&
+				!this.abort.signal.aborted
+			) {
+				const patch = await job.tree.patch();
+				if (patch) {
+					const diff = preview(patch);
+					this.ui.diff(diff);
+					if (
+						(await this.main.core.send("permit", { name: "merge" })) ===
+							"ask" &&
+						(await this.confirm(
+							"Apply changes from " + job.id + "?\n" + diff,
+							"merge",
+						))
+					) {
+						const written = await job.tree.apply(patch);
+						for (const path of written)
+							await this.io.changed(path).catch(() => {});
+						text += "\nChanges applied.";
+					} else text += "\nChanges declined.";
+				}
+			}
+		} catch (e) {
+			text += "\nMerge failed: " + reason(e);
+		} finally {
+			if (job.prepared)
+				await job.tree?.clean().catch((e) => this.ui.log(reason(e)));
+			await this.main.core.send("release");
+		}
+		return text;
+	}
+	// Surface finished user-spawned jobs, but only when idle: never during a
+	// running turn, and only after the prompt queue drains. busy is held while
+	// collecting so a merge confirm cannot interleave with a new turn.
+	private async harvest(): Promise<void> {
+		if (this.busy || this.queue.length) return;
+		const done = this.jobs.filter((j) => j.user && j.state !== "running");
+		if (!done.length) return;
+		this.busy = true;
+		this.abort = new AbortController();
+		try {
+			for (const job of done) {
+				this.jobs = this.jobs.filter((j) => j !== job);
+				try {
+					this.ui.log(await this.settle(job));
+				} catch (e) {
+					this.ui.log(job.id + " collection failed: " + reason(e));
+				}
+			}
+		} finally {
+			this.busy = false;
+			this.metrics();
+			const next = this.queue.shift();
+			if (next) this.turn(next.input).then(next.resolve, next.reject);
+			else {
+				this.ui.status("Ready · " + this.model);
+				// A job may have finished while this harvest held busy.
+				void this.harvest();
+			}
+		}
 	}
 	private async command(input: string) {
 		const [key, arg, path, line, column] = input.trim().split(/\s+/);
@@ -1080,8 +1191,70 @@ export class Engine {
 						this.id +
 						"\n\nApprovals · edit, shell, MCP and merge",
 				);
-			default:
-				return this.ui.log(help);
+			case "/commands":
+				return this.ui.log(
+					loadCommands(this.root, this.home)
+						.map((c) => "/" + c.name + " · " + c.description + " · " + c.source)
+						.join("\n") || "No custom commands",
+				);
+			case "/init":
+				this.ui.log("Running /init");
+				return INIT_PROMPT;
+			case "/spawn": {
+				const m = input
+					.trim()
+					.match(/^\/spawn\s+(worker|explorer|reviewer)\s+(\S[\s\S]*)/);
+				if (!m)
+					return this.ui.log("/spawn <worker|explorer|reviewer> <prompt>");
+				try {
+					return this.ui.log(await this.start(m[1] as Role, m[2].trim(), true));
+				} catch (e) {
+					return this.ui.log("Spawn failed: " + reason(e));
+				}
+			}
+			case "/parallel": {
+				const rows = input
+					.split("\n")
+					.slice(1)
+					.map((l) => l.trim())
+					.filter(Boolean);
+				if (!rows.length)
+					return this.ui.log(
+						"/parallel then one <worker|explorer|reviewer> <prompt> per line",
+					);
+				for (const row of rows) {
+					const m = row.match(/^(worker|explorer|reviewer)\s+(\S[\s\S]*)/);
+					if (!m) {
+						this.ui.log("Skipped · " + row.slice(0, 80));
+						continue;
+					}
+					try {
+						this.ui.log(await this.start(m[1] as Role, m[2], true));
+					} catch (e) {
+						this.ui.log("Skipped " + m[1] + " · " + reason(e));
+					}
+				}
+				return;
+			}
+			case "/stop": {
+				const stopping = this.jobs.filter(
+					(j) => j.state === "running" && (!arg || j.id === arg),
+				);
+				if (!stopping.length)
+					return this.ui.log(arg ? "No running job " + arg : "No running jobs");
+				for (const j of stopping) j.halt();
+				return this.ui.log("Stopped · " + stopping.map((j) => j.id).join(", "));
+			}
+			default: {
+				// Unknown command: a fresh scan of .rupture/commands and
+				// <home>/commands (cheap; cached only within this lookup).
+				const custom = loadCommands(this.root, this.home).find(
+					(c) => "/" + c.name === key.toLowerCase(),
+				);
+				if (!custom) return this.ui.log(help);
+				this.ui.log("Running /" + custom.name + " (custom)");
+				return expandCommand(custom, input.trim().slice(key.length).trim());
+			}
 		}
 	}
 	async submit(input: string): Promise<string | undefined> {
@@ -1141,20 +1314,24 @@ export class Engine {
 		this.metrics();
 		const begun = Date.now();
 		try {
+			let prompt = input;
 			if (input.startsWith("/")) {
-				await this.command(input);
-				return;
+				// A command either handles itself (void) or expands to a prompt
+				// (/init, custom commands) that runs through the normal path.
+				const expanded = await this.command(input);
+				if (typeof expanded !== "string") return;
+				prompt = expanded;
 			}
 			this.rounds = 0;
 			this.fallbackNoticed = false;
-			this.log.info("turn start", { prompt: input.slice(0, 100) });
+			this.log.info("turn start", { prompt: prompt.slice(0, 100) });
 			if (this.checkpoints.enabled)
 				try {
 					await this.checkpoints.save(
 						"turn " +
 							(this.sessions.userTurns(this.id).length + 1) +
 							" · " +
-							input.slice(0, 40),
+							prompt.slice(0, 40),
 					);
 				} catch (e) {
 					if (!this.checkpointWarned) {
@@ -1162,9 +1339,9 @@ export class Engine {
 						this.ui.log("Checkpoint skipped: " + reason(e));
 					}
 				}
-			this.ui.log("**You** · " + input);
-			const answer = await this.loop(this.main, this.attach(input));
-			if (this.jobs.length) {
+			this.ui.log("**You** · " + prompt);
+			const answer = await this.loop(this.main, this.attach(prompt));
+			if (this.jobs.some((j) => !j.user)) {
 				const reports = await this.collect();
 				this.ui.log(reports);
 				await this.record(this.main, "restore", {
@@ -1172,6 +1349,7 @@ export class Engine {
 					text: "Subagent report: " + reports,
 				});
 			}
+			await this.runHooks("turnEnd", { detail: answer.slice(0, 500) });
 			this.log.info("turn end", {
 				ms: Date.now() - begun,
 				rounds: this.rounds,
@@ -1183,7 +1361,7 @@ export class Engine {
 				error: reason(e),
 			});
 			this.abort.abort();
-			if (this.jobs.length) await this.collect();
+			if (this.jobs.some((j) => !j.user)) await this.collect();
 			await this.main.core.send("cancel").catch(() => {});
 			throw e;
 		} finally {
@@ -1193,7 +1371,10 @@ export class Engine {
 			if (next) {
 				this.log.debug("queue drain", { depth: this.queue.length });
 				this.turn(next.input).then(next.resolve, next.reject);
-			} else this.ui.status("Ready · " + this.model);
+			} else {
+				this.ui.status("Ready · " + this.model);
+				void this.harvest();
+			}
 		}
 	}
 	cancel() {
@@ -1203,6 +1384,7 @@ export class Engine {
 	}
 	async close() {
 		this.cancel();
+		for (const j of this.jobs) j.halt();
 		await this.io.close();
 		this.main?.core.close();
 	}

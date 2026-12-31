@@ -718,6 +718,252 @@ test("subagent transcripts persist to disk and /focus prints them", async () => 
 		await t.close();
 	}
 });
+test("custom slash commands expand, queue while busy, and /commands lists them", async () => {
+	const p = new Provider();
+	const seen: string[] = [];
+	let release!: () => void;
+	const gate = new Promise<void>((r) => {
+		release = r;
+	});
+	p.stream = async (_m, _s, msgs) => {
+		seen.push(msgs.filter((m) => m.role === "user").at(-1)!.text);
+		if (seen.length === 1) await gate;
+		return { message: { role: "assistant", text: "ok" }, cost: 0, tokens: 1 };
+	};
+	const t = setup(p, "no", false, {
+		prepare: (root) => {
+			mkdirSync(join(root, ".rupture", "commands"), { recursive: true });
+			writeFileSync(
+				join(root, ".rupture", "commands", "hello.md"),
+				"# Greet the args\nSay hello to $1 then $2 ($ARGUMENTS)",
+			);
+		},
+	});
+	try {
+		await t.engine.open();
+		const first = t.engine.submit("slow");
+		const queued = t.engine.submit("/hello a b");
+		release();
+		await first;
+		expect(await queued).toBe("ok");
+		expect(seen).toContain("Say hello to a then b (a b)");
+		expect(t.out.join("\n")).toContain("Running /hello (custom)");
+		const before = t.out.length;
+		await t.engine.submit("/commands");
+		expect(t.out.slice(before).join("\n")).toContain(
+			"/hello · Greet the args · project",
+		);
+		await t.engine.submit("/nosuch");
+		expect(t.out.join("\n")).toContain("/spawn <role> <prompt>");
+	} finally {
+		await t.close();
+	}
+});
+test("preTool hook exit 2 blocks the tool without an approval prompt", async () => {
+	const p = new Provider();
+	let n = 0;
+	let result = "";
+	p.stream = async (_m, _s, msgs) => {
+		if (n++ === 0)
+			return {
+				message: {
+					role: "assistant",
+					text: "",
+					calls: [
+						{
+							id: "c1",
+							name: "write",
+							args: { path: "guard.txt", content: "x" },
+						},
+					],
+				},
+				cost: 0,
+				tokens: 1,
+			};
+		result = msgs.at(-1)!.text;
+		return { message: { role: "assistant", text: "done" }, cost: 0, tokens: 1 };
+	};
+	const t = setup(p, "yes", false, {
+		prepare: (root) => {
+			mkdirSync(join(root, ".rupture"), { recursive: true });
+			writeFileSync(
+				join(root, ".rupture", "settings.json"),
+				JSON.stringify({
+					hooks: {
+						preTool: [{ match: "write", command: "echo vetoed && exit 2" }],
+					},
+				}),
+			);
+		},
+	});
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("write it")).toBe("done");
+		expect(result).toContain("Blocked by preTool hook");
+		expect(result).toContain("vetoed");
+		expect(t.asks).toHaveLength(0);
+		expect(existsSync(join(t.root, "guard.txt"))).toBe(false);
+	} finally {
+		await t.close();
+	}
+});
+test("turnEnd hook runs after the answer", async () => {
+	const p = new Provider();
+	p.stream = async () => ({
+		message: { role: "assistant", text: "final words" },
+		cost: 0,
+		tokens: 1,
+	});
+	const t = setup(p, "no", false, {
+		prepare: (root) => {
+			mkdirSync(join(root, ".rupture"), { recursive: true });
+			writeFileSync(
+				join(root, ".rupture", "settings.json"),
+				JSON.stringify({
+					hooks: { turnEnd: [{ command: "echo done > turn-end.txt" }] },
+				}),
+			);
+		},
+	});
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("talk")).toBe("final words");
+		expect(existsSync(join(t.root, "turn-end.txt"))).toBe(true);
+	} finally {
+		await t.close();
+	}
+});
+test("/init submits the repository-analysis prompt", async () => {
+	const p = new Provider();
+	let seen = "";
+	p.stream = async (_m, _s, msgs) => {
+		seen = msgs.filter((m) => m.role === "user").at(-1)!.text;
+		return { message: { role: "assistant", text: "ok" }, cost: 0, tokens: 1 };
+	};
+	const t = setup(p);
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("/init")).toBe("ok");
+		expect(seen).toContain("AGENTS.md");
+		expect(t.out.join("\n")).toContain("Running /init");
+	} finally {
+		await t.close();
+	}
+});
+test("user-spawned explorer defers its report past a running turn", async () => {
+	const p = new Provider();
+	const t = setup(p, "yes");
+	try {
+		let go!: () => void;
+		const gate = new Promise<void>((r) => {
+			go = r;
+		});
+		p.stream = async (_m, system) => {
+			if (!system.endsWith("main")) {
+				await gate;
+				return {
+					message: { role: "assistant", text: "scanned-all" },
+					cost: 0,
+					tokens: 1,
+				};
+			}
+			go();
+			// Give the job time to finish while this turn is still running.
+			await new Promise((r) => setTimeout(r, 300));
+			return {
+				message: { role: "assistant", text: "turn-complete" },
+				cost: 0,
+				tokens: 1,
+			};
+		};
+		await t.engine.open();
+		await t.engine.submit("/spawn explorer scan the repo");
+		expect(t.out.join("\n")).toContain("explorer-1 started.");
+		await t.engine.submit("look busy");
+		for (let i = 0; i < 200 && !t.out.join("\n").includes("scanned-all"); i++)
+			await new Promise((r) => setTimeout(r, 10));
+		const text = t.out.join("\n");
+		expect(text).toContain("explorer-1 ready: scanned-all");
+		expect(text.indexOf("scanned-all")).toBeGreaterThan(
+			text.indexOf("turn-complete"),
+		);
+	} finally {
+		await t.close();
+	}
+});
+test("/stop cancels a running user job", async () => {
+	const p = new Provider();
+	const t = setup(p, "yes");
+	try {
+		let streaming = false;
+		p.stream = async (_m, system, _h, _tools, signal) => {
+			if (!system.endsWith("main")) {
+				streaming = true;
+				return new Promise((_resolve, reject) => {
+					signal.addEventListener("abort", () => reject(Error("halted")), {
+						once: true,
+					});
+				});
+			}
+			return { message: { role: "assistant", text: "ok" }, cost: 0, tokens: 1 };
+		};
+		await t.engine.open();
+		await t.engine.submit("/spawn explorer dig forever");
+		expect(t.out.join("\n")).toContain("explorer-1 started.");
+		for (let i = 0; i < 200 && !streaming; i++)
+			await new Promise((r) => setTimeout(r, 10));
+		expect(streaming).toBe(true);
+		await t.engine.submit("/stop explorer-1");
+		expect(t.out.join("\n")).toContain("Stopped · explorer-1");
+		for (
+			let i = 0;
+			i < 200 && !t.out.join("\n").includes("explorer-1 failed");
+			i++
+		)
+			await new Promise((r) => setTimeout(r, 10));
+		expect(t.out.join("\n")).toContain("explorer-1 failed: halted");
+		await t.engine.submit("/stop");
+		expect(t.out.join("\n")).toContain("No running jobs");
+	} finally {
+		await t.close();
+	}
+});
+test("/parallel spawns a job per body line and hints when empty", async () => {
+	const p = new Provider();
+	p.stream = async (_m, system) => ({
+		message: {
+			role: "assistant",
+			text: system.endsWith("main") ? "m" : "sub-report",
+		},
+		cost: 0,
+		tokens: 1,
+	});
+	const t = setup(p, "yes");
+	try {
+		await t.engine.open();
+		await t.engine.submit("/parallel");
+		expect(t.out.join("\n")).toContain("one <worker|explorer|reviewer>");
+		await t.engine.submit(
+			"/parallel\nexplorer map the repo\nreviewer audit changes",
+		);
+		expect(t.out.join("\n")).toContain("explorer-1 started.");
+		expect(t.out.join("\n")).toContain("reviewer-2 started.");
+		for (
+			let i = 0;
+			i < 200 &&
+			!(
+				t.out.join("\n").includes("explorer-1 ready") &&
+				t.out.join("\n").includes("reviewer-2 ready")
+			);
+			i++
+		)
+			await new Promise((r) => setTimeout(r, 10));
+		expect(t.out.join("\n")).toContain("explorer-1 ready: sub-report");
+		expect(t.out.join("\n")).toContain("reviewer-2 ready: sub-report");
+	} finally {
+		await t.close();
+	}
+});
 test("RUPTURE_DEBUG=1 writes a session debug log with tool-call lines", async () => {
 	const prior = process.env.RUPTURE_DEBUG;
 	process.env.RUPTURE_DEBUG = "1";

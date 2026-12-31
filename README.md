@@ -107,6 +107,8 @@ Akhiran `#low`, `#medium`, atau `#high` pada id model mengatur reasoning effort,
 - `/model [provider/id]`, `/mode [m]`, `/permissions`, `/undo`, `/rewind [n]`, `/agents`, `/diff`, `/settings`, `/help` dan `/quit` tersedia dari editor.
 - `@path/ke/file` di dalam prompt menyisipkan isi file tersebut ke konteks (maksimal 256 KB per file). Diff pada dialog persetujuan dan panel diff ditampilkan berwarna.
 - `/usage` menampilkan model, total token dan biaya, perkiraan konteks, antrean, serta status akun ChatGPT. `/focus [job]` menampilkan transkrip subagent, yang juga tersimpan di `~/.rupture/transcripts`.
+- `/spawn <worker|explorer|reviewer> <prompt>` memulai subagent dari editor. `/parallel` multi-baris memulai beberapa sekaligus (satu `role prompt` per baris, maksimal tiga slot), dan `/stop [job]` menghentikannya. Hasil dikumpulkan saat giliran dan antrean selesai; hasil worker tetap melewati tinjauan merge. Esc tidak menghentikan job yang dimulai pengguna.
+- `/init` menganalisis repo dan menulis atau memperbarui `AGENTS.md`. `/commands` menampilkan perintah kustom.
 - `/mcp [server]` menampilkan status atau daftar tool. Coba `/lsp symbols core/main.blood` atau `/lsp hover src/main.ts 1 1`. Nomor baris dan kolom dimulai dari satu.
 - Ketik `/` untuk melihat perintah yang cocok pada baris status. Tab atau panah kanan melengkapi perintah saat kandidat tinggal satu.
 - `--print` mencetak jawaban akhir. Permintaan tindakan yang membutuhkan konfirmasi ditolak otomatis di mode tanpa TTY kecuali mode mengizinkannya. `--output json` mencetak satu objek JSON (`answer`, `session`, `model`, `tokens`, `cost`). Tanpa argumen prompt, mode headless membaca prompt dari stdin (maksimal 1 MiB). `--version` menampilkan versi Rupture dan Bun; `--verbose` menulis log debug ke `~/.rupture/logs`.
@@ -152,6 +154,24 @@ Keputusan deny dari tabel izin core Blood bersifat final. Untuk tindakan yang bi
 Aturan berupa nama tool (`write`, `edit`, `merge`) atau pola `bash:...`, `mcp:...`, `lsp:...`, `web:...` dengan wildcard `*` dan `?`. Deny selalu menang, termasuk atas `full-auto`. Mode `plan` menolak semua tindakan yang memerlukan izin, `ask` meminta persetujuan (bawaan), `auto-edit` mengizinkan write dan edit, dan `full-auto` mengizinkan semuanya kecuali yang di-deny. Atur mode per sesi lewat `/mode`, flag `--mode`, atau `RUPTURE_MODE` — ini juga cara memberi izin pada mode headless `--print`. Tombol A pada dialog persetujuan menyimpan aturan allow ke file proyek, dan `/permissions` menampilkan serta mengubah aturan.
 
 Setiap giliran menyimpan checkpoint berupa snapshot Git di `.git/rupture` tanpa menyentuh index atau branch. `/undo` memulihkan workspace ke checkpoint terakhir setelah konfirmasi. `/rewind [n]` mencabangkan percakapan pada giliran n dan memulihkan file dari checkpoint pasangannya; tanpa repositori Git hanya percakapan yang dicabangkan.
+
+## Perintah kustom dan hooks
+
+Perintah kustom berupa file markdown di `.rupture/commands/<nama>.md` (proyek) atau `~/.rupture/commands/<nama>.md` (global). Baris pertama `# deskripsi` menjadi keterangan; sisanya adalah template prompt dengan `$ARGUMENTS`, `$1`–`$9`, dan `$$` untuk `$` literal. `/nama argumen` menjalankan template sebagai prompt biasa — lengkap dengan checkpoint, `@file`, dan hooks. Nama yang bentrok dengan perintah bawaan diabaikan.
+
+Hooks dideklarasikan pada file settings yang sama dengan aturan izin:
+
+```json
+{
+  "hooks": {
+    "preTool": [{ "match": "bash:git *", "command": "./cek.sh" }],
+    "postTool": [{ "command": "echo selesai" }],
+    "turnEnd": [{ "command": "notify-send giliran" }]
+  }
+}
+```
+
+Hook menerima payload JSON lewat stdin serta env `RUPTURE_HOOK_EVENT` dan `RUPTURE_HOOK_ACTION`, dengan timeout 10 detik. Hook `preTool` yang keluar dengan kode 2 memblokir tool tersebut sebelum dialog persetujuan muncul. Pola `match` memakai sintaks glob yang sama dengan aturan izin. Hook berjalan hanya untuk agent utama.
 
 ## Cara kerja dan izin
 

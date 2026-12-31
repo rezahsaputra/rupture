@@ -197,7 +197,7 @@ test("slash autocomplete hints matches and Tab completes a unique command", asyn
 		expect(hint).toContain("/sessions");
 		expect(hint).toContain("/settings");
 		for (let i = 0; i < 3; i++) r.mockInput.pressBackspace();
-		await r.mockInput.typeText("/com");
+		await r.mockInput.typeText("/compa");
 		r.mockInput.pressTab();
 		await r.renderOnce();
 		expect(r.captureCharFrame()).toContain("/compact");
