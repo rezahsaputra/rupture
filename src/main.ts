@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { planStatus, defaultPlanModel } from "./subscription";
 import { Engine } from "./engine";
+import type { Mode } from "./permissions";
 import { Core } from "./core";
 import { Provider } from "./provider";
 import { startUI, type UI } from "./ui";
@@ -50,7 +51,8 @@ function config(path: string) {
 	}
 }
 const usage =
-	"rupture [--resume] [--model provider/id] [--print] [--version] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
+	"rupture [--resume] [--model provider/id] [--mode plan|ask|auto-edit|full-auto] [--print] [--version] [prompt] | doctor | login [chatgpt|claude|status] | logout | claude";
+const MODES: readonly string[] = ["plan", "ask", "auto-edit", "full-auto"];
 async function main() {
 	const { values, positionals } = parseArgs({
 		args: process.argv.slice(2),
@@ -58,6 +60,7 @@ async function main() {
 		options: {
 			help: { type: "boolean", short: "h" },
 			model: { type: "string" },
+			mode: { type: "string" },
 			version: { type: "boolean" },
 			resume: { type: "boolean" },
 			session: { type: "string" },
@@ -82,6 +85,10 @@ async function main() {
 		console.log(`rupture ${version} · Bun ${Bun.version}`);
 		return;
 	}
+	const modeFlag = values.mode || process.env.RUPTURE_MODE || "";
+	if (modeFlag && !MODES.includes(modeFlag))
+		throw Error("--mode must be one of " + MODES.join(", ") + "\n" + usage);
+	const mode = (modeFlag || undefined) as Mode | undefined;
 	const root = resolve(process.env.RUPTURE_ROOT || process.cwd());
 	const workspace = process.env.RUPTURE_WORKSPACE_ID || root;
 	const home = resolve(process.env.RUPTURE_HOME || join(homedir(), ".rupture"));
@@ -278,7 +285,16 @@ async function main() {
 		});
 	}
 	try {
-		engine = new Engine(root, home, servers, ui, model, provider, workspace);
+		engine = new Engine(
+			root,
+			home,
+			servers,
+			ui,
+			model,
+			provider,
+			workspace,
+			mode,
+		);
 		await engine.open(resume);
 		opened = true;
 		if (headless) {

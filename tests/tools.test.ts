@@ -24,6 +24,7 @@ async function setup(
 	const root = await mkdtemp(path.join(os.tmpdir(), "rupture-tools-"));
 	roots.push(root);
 	const approvals: string[] = [],
+		actions: (string | undefined)[] = [],
 		changed: string[] = [];
 	const tools = new Tools(
 		root,
@@ -31,15 +32,16 @@ async function setup(
 			op === "anchor"
 				? (opts.anchor?.(text) ?? `opaque-anchor:${text.length}`)
 				: (opts.patch?.(text, args) ?? args.content),
-		async (q) => {
+		async (q, action) => {
 			approvals.push(q);
+			actions.push(action);
 			return opts.approve ?? true;
 		},
 		async (p) => {
 			changed.push(p);
 		},
 	);
-	return { root, tools, approvals, changed };
+	return { root, tools, approvals, actions, changed };
 }
 // Faithful JS port of core/hashline.blood for realistic anchor/patch mocks.
 function hashText(text: string): string {
@@ -338,6 +340,25 @@ describe("workspace tools", () => {
 			"src.ts:1:needle here",
 		);
 		expect(await run(tools, "glob", { pattern: "*.ts" })).toBe("src.ts");
+	});
+
+	test("approval carries the action behind each request", async () => {
+		const { root, tools, actions } = await setup({
+			patch: () => "one\nchanged",
+		});
+		await run(tools, "write", { path: "f.txt", content: "x" });
+		await writeFile(path.join(root, "a.txt"), "one\ntwo");
+		await run(tools, "edit", {
+			path: "a.txt",
+			snapshot: "opaque-anchor:7",
+			start: 2,
+			end: 2,
+			hash: "h",
+			endHash: "h",
+			content: "changed",
+		});
+		await run(tools, "bash", { command: "echo hi there" });
+		expect(actions).toEqual(["write", "edit", "bash:echo hi there"]);
 	});
 
 	test("honors cancellation before starting", async () => {

@@ -165,6 +165,96 @@ describe("Sessions", () => {
 		expect(events[201]).toEqual({ done: true });
 	});
 
+	test("userTurns orders user messages across both shapes and trims to 80 chars", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		sessions.append(id, { type: "usage", cost: 0 });
+		sessions.append(id, { role: "user", text: "first ask\nmore detail" });
+		sessions.append(id, { role: "assistant", text: "answer" });
+		sessions.append(id, {
+			type: "user",
+			time: 2,
+			message: { role: "user", text: `  ${"y".repeat(100)}` },
+		});
+		sessions.append(id, { type: "tool", name: "bash" });
+		sessions.append(id, { role: "user", text: "third" });
+		expect(sessions.userTurns(id)).toEqual([
+			{ turn: 1, text: "first ask" },
+			{ turn: 2, text: "y".repeat(80) },
+			{ turn: 3, text: "third" },
+		]);
+		expect(sessions.userTurns(crypto.randomUUID())).toEqual([]);
+		expect(sessions.userTurns("../escape")).toEqual([]);
+	});
+
+	test("fork without a turn matches whole-conversation branch behavior", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		sessions.append(id, { role: "user", text: "origin" });
+		sessions.append(id, { role: "assistant", text: "reply" });
+		const viaBranch = sessions.branch(id);
+		const viaFork = sessions.fork(id);
+		expect(viaFork).not.toBe(id);
+		expect(sessions.load(viaFork)).toEqual(sessions.load(id));
+		expect(sessions.load(viaFork)).toEqual(sessions.load(viaBranch));
+		expect(await readFile(path.join(sessions["dir"], viaFork), "utf8")).toBe(
+			await readFile(path.join(sessions["dir"], viaBranch), "utf8"),
+		);
+	});
+
+	test("fork(uptoTurn=1) keeps turn 1's full exchange and drops later turns", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		sessions.append(id, { role: "user", text: "turn one ask" });
+		sessions.append(id, { role: "assistant", text: "turn one answer" });
+		sessions.append(id, { type: "tool", name: "bash", output: "ok" });
+		sessions.append(id, {
+			type: "user",
+			time: 2,
+			message: { role: "user", text: "turn two ask" },
+		});
+		sessions.append(id, { role: "assistant", text: "turn two answer" });
+		sessions.append(id, { role: "user", text: "turn three ask" });
+		sessions.append(id, { role: "assistant", text: "turn three answer" });
+		const before = sessions.load(id);
+		const fork = sessions.fork(id, 1);
+		const raw = await readFile(path.join(sessions["dir"], fork), "utf8");
+		expect(raw.endsWith("\n")).toBe(true);
+		const events = raw
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+		expect(events).toEqual([
+			{ role: "user", text: "turn one ask" },
+			{ role: "assistant", text: "turn one answer" },
+			{ type: "tool", name: "bash", output: "ok" },
+		]);
+		expect(sessions.userTurns(fork)).toEqual([
+			{ turn: 1, text: "turn one ask" },
+		]);
+		expect(sessions.load(id)).toEqual(before);
+		const last = sessions.fork(id, 3);
+		expect(sessions.load(last)).toEqual(before);
+	});
+
+	test("forked sessions surface in entries with a title, and bad ids or turns throw", async () => {
+		const { sessions } = await setup();
+		const id = sessions.create();
+		sessions.append(id, { role: "user", text: "Fix the parser\ndetails" });
+		sessions.append(id, { role: "assistant", text: "done" });
+		const fork = sessions.fork(id, 1);
+		expect(sessions.entries().find((entry) => entry.id === fork)).toMatchObject(
+			{ id: fork, title: "Fix the parser" },
+		);
+		expect(() => sessions.fork(crypto.randomUUID())).toThrow();
+		expect(() => sessions.fork("../escape")).toThrow("Invalid session id");
+		expect(() => sessions.fork(id, 0)).toThrow("Invalid turn");
+		expect(() => sessions.fork(id, 1.5)).toThrow("Invalid turn");
+		expect(() => sessions.fork(id, 5)).toThrow(
+			"Invalid turn: 5 (session has 1 user turns)",
+		);
+	});
+
 	test("separates workspaces by hashed id and refuses symlink session files", async () => {
 		const { home } = await setup();
 		const a = new Sessions(home, "a");

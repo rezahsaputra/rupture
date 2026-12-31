@@ -1,40 +1,58 @@
 import { expect, test } from "bun:test";
 import { Engine } from "../src/engine";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	writeFileSync,
+	readFileSync,
+	rmSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Provider, type Msg } from "../src/provider";
-function setup(provider = new Provider(), approve = "no") {
+type Ask = (
+	q: string,
+	confirm: boolean,
+	extra?: readonly string[],
+) => Promise<string>;
+function setup(provider = new Provider(), approve: string | Ask = "no", git = false) {
 	const root = mkdtempSync(join(tmpdir(), "rupture-"));
+	const home = mkdtempSync(join(tmpdir(), "rupture-home-"));
 	writeFileSync(join(root, "README.md"), "hello world\n");
+	if (git)
+		for (const args of [
+			["init", "-q"],
+			["config", "user.email", "test@rupture.invalid"],
+			["config", "user.name", "test"],
+		])
+			Bun.spawnSync(["git", ...args], { cwd: root });
 	const out: string[] = [];
 	const log = (s: string) => {
 		out.push(s);
 	};
+	const asks: { q: string; extra?: readonly string[] }[] = [];
 	const ui = {
 		log,
 		delta: log,
 		agents: () => {},
 		diff: () => {},
 		status: () => {},
-		ask: async () => approve,
+		ask: async (q: string, confirm: boolean, extra?: readonly string[]) => {
+			asks.push({ q, extra });
+			return typeof approve === "function" ? approve(q, confirm, extra) : approve;
+		},
 		close: () => {},
 	};
-	const engine = new Engine(
-		root,
-		join(root, ".rupture"),
-		{},
-		ui,
-		"mock/local",
-		provider,
-	);
+	const engine = new Engine(root, home, {}, ui, "mock/local", provider);
 	return {
 		root,
 		engine,
 		out,
+		asks,
 		async close() {
 			await engine.close();
 			rmSync(root, { recursive: true, force: true });
+			rmSync(home, { recursive: true, force: true });
 		},
 	};
 }
@@ -288,6 +306,171 @@ test("system prompt carries date, platform, workspace and git state", async () =
 		expect(sys).toContain("Platform: " + process.platform);
 		expect(sys).toContain("Workspace: " + t.root);
 		expect(sys).toContain("Git: ");
+	} finally {
+		await t.close();
+	}
+});
+test("plan mode denies writes without asking and brands the system prompt", async () => {
+	const p = new Provider();
+	let n = 0;
+	let sys = "";
+	p.stream = async (_m, system) => {
+		sys = system;
+		return {
+			message:
+				n++ === 0
+					? {
+							role: "assistant",
+							text: "",
+							calls: [
+								{ id: "c1", name: "write", args: { path: "f.txt", content: "x" } },
+							],
+						}
+					: { role: "assistant", text: "done" },
+			cost: 0,
+			tokens: 1,
+		};
+	};
+	const t = setup(p, "yes");
+	try {
+		await t.engine.open();
+		await t.engine.submit("/mode plan");
+		expect(t.out.join("\n")).toContain("Mode · plan");
+		expect(await t.engine.submit("write it")).toBe("done");
+		expect(t.asks).toHaveLength(0);
+		expect(existsSync(join(t.root, "f.txt"))).toBe(false);
+		expect(sys).toContain("Mode: plan");
+		expect(t.out.join("\n")).toContain("Denied by permissions (mode plan)");
+	} finally {
+		await t.close();
+	}
+});
+test("always persists a project allow rule and skips the next ask", async () => {
+	const p = new Provider();
+	let n = 0;
+	p.stream = async () => {
+		const round = n++;
+		return {
+			message:
+				round < 2
+					? {
+							role: "assistant",
+							text: "",
+							calls: [
+								{
+									id: "c" + round,
+									name: "write",
+									args: { path: "w.txt", content: "c" + round },
+								},
+							],
+						}
+					: { role: "assistant", text: "done" },
+			cost: 0,
+			tokens: 1,
+		};
+	};
+	const t = setup(p, "always");
+	try {
+		await t.engine.open();
+		expect(await t.engine.submit("write twice")).toBe("done");
+		expect(t.asks).toHaveLength(1);
+		expect(t.asks[0].extra).toEqual(["always"]);
+		const saved = JSON.parse(
+			readFileSync(join(t.root, ".rupture", "settings.json"), "utf8"),
+		);
+		expect(saved.allow).toContain("write");
+		expect(readFileSync(join(t.root, "w.txt"), "utf8")).toBe("c1");
+	} finally {
+		await t.close();
+	}
+});
+test("/undo restores files from the pre-turn checkpoint", async () => {
+	const p = new Provider();
+	let n = 0;
+	p.stream = async () => ({
+		message:
+			n++ === 0
+				? {
+						role: "assistant",
+						text: "",
+						calls: [
+							{
+								id: "c1",
+								name: "write",
+								args: { path: "README.md", content: "changed" },
+							},
+						],
+					}
+				: { role: "assistant", text: "done" },
+		cost: 0,
+		tokens: 1,
+	});
+	const t = setup(p, "yes", true);
+	try {
+		await t.engine.open();
+		await t.engine.submit("change readme");
+		expect(readFileSync(join(t.root, "README.md"), "utf8")).toBe("changed");
+		await t.engine.submit("/undo");
+		expect(readFileSync(join(t.root, "README.md"), "utf8")).toBe(
+			"hello world\n",
+		);
+		expect(t.out.join("\n")).toContain("Restored 1 file(s)");
+		await t.engine.submit("/undo");
+		expect(t.out.join("\n")).toContain("Nothing to undo");
+	} finally {
+		await t.close();
+	}
+});
+test("/rewind lists turns and forks the conversation", async () => {
+	const p = new Provider();
+	p.stream = async (_m, _s, msgs) => ({
+		message: { role: "assistant", text: "re " + msgs.at(-1)!.text },
+		cost: 0,
+		tokens: 1,
+	});
+	const t = setup(p);
+	try {
+		await t.engine.open();
+		await t.engine.submit("alpha");
+		await t.engine.submit("beta");
+		await t.engine.submit("/rewind");
+		const listed = t.out.join("\n");
+		expect(listed).toContain("1. alpha");
+		expect(listed).toContain("2. beta");
+		const before = t.engine.id;
+		await t.engine.submit("/rewind 1");
+		expect(t.engine.id).not.toBe(before);
+		expect(t.out.join("\n")).toContain("without git");
+		await t.engine.submit("/rewind 9");
+		expect(t.out.join("\n")).toContain("1-1");
+		expect(await t.engine.submit("gamma")).toBe("re gamma");
+	} finally {
+		await t.close();
+	}
+});
+test("@file mentions expand into the recorded prompt", async () => {
+	const p = new Provider();
+	let seen: Msg[] = [];
+	p.stream = async (_m, _s, msgs) => {
+		seen = msgs;
+		return { message: { role: "assistant", text: "ok" }, cost: 0, tokens: 1 };
+	};
+	const t = setup(p);
+	try {
+		writeFileSync(join(t.root, "notes.txt"), "alpha beta\n");
+		await t.engine.open();
+		await t.engine.submit("summarize @notes.txt and @missing.txt");
+		const user = seen.find((m) => m.role === "user");
+		expect(user?.text).toContain("[@notes.txt]");
+		expect(user?.text).toContain("alpha beta");
+		expect(user?.text).toContain("@missing.txt");
+		expect(user?.text).not.toContain("[@missing.txt]");
+		expect(t.out.join("\n")).toContain("Attached @notes.txt");
+		const id = t.engine.id;
+		await t.engine.submit("/new");
+		await t.engine.submit("/resume " + id);
+		await t.engine.submit("again");
+		expect(seen.map((m) => m.text).join("\n")).toContain("alpha beta");
 	} finally {
 		await t.close();
 	}

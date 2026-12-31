@@ -96,7 +96,8 @@ Permintaan yang gagal sementara karena HTTP 429, 5xx, atau gangguan jaringan diu
 - `/new`, `/sessions`, `/resume [id]`, `/branch` dan `/export` mengelola sesi. Cabang menyalin riwayat percakapan. File proyek tetap di tempatnya.
 - `/compact` meringkas konteks dengan model aktif. Ringkasan otomatis dipicu pada 80% batas konteks ketika semua hasil tool sudah terkumpul. Dua giliran pengguna terakhir dipertahankan utuh setelah ringkasan.
 - Prompt yang dikirim saat giliran masih berjalan masuk antrean dan dijalankan berurutan. Esc membatalkan giliran beserta antreannya. `/sessions` menampilkan judul yang diambil dari prompt pertama tiap sesi.
-- `/model [provider/id]`, `/agents`, `/diff`, `/settings`, `/help` dan `/quit` tersedia dari editor.
+- `/model [provider/id]`, `/mode [m]`, `/permissions`, `/undo`, `/rewind [n]`, `/agents`, `/diff`, `/settings`, `/help` dan `/quit` tersedia dari editor.
+- `@path/ke/file` di dalam prompt menyisipkan isi file tersebut ke konteks (maksimal 256 KB per file). Diff pada dialog persetujuan dan panel diff ditampilkan berwarna.
 - `/mcp [server]` menampilkan status atau daftar tool. Coba `/lsp symbols core/main.blood` atau `/lsp hover src/main.ts 1 1`. Nomor baris dan kolom dimulai dari satu.
 - Ketik `/` untuk melihat perintah yang cocok pada baris status. Tab atau panah kanan melengkapi perintah saat kandidat tinggal satu.
 - `--print` mencetak jawaban akhir. Permintaan tindakan yang membutuhkan konfirmasi ditolak otomatis di mode tanpa TTY. `--version` menampilkan versi Rupture dan Bun.
@@ -121,6 +122,22 @@ Konfigurasi global di `~/.rupture/config.json` dan override proyek di `.rupture/
 ```
 
 Rupture membaca `AGENTS.md` di root serta indeks `.agents/skills/*/SKILL.md`. Tinjau sumber proyek dan perintah server sebelum memberikan persetujuan. Server MCP dan LSP lokal dijalankan di container pengendali. Instal dependensi khusus proyek melalui image turunan bila diperlukan.
+
+## Izin dan mode
+
+Keputusan deny dari tabel izin core Blood bersifat final. Untuk tindakan yang biasanya meminta persetujuan, Rupture membaca aturan dari `~/.rupture/settings.json` (global) dan `.rupture/settings.json` (proyek):
+
+```json
+{
+	"mode": "auto-edit",
+	"allow": ["bash:bun test *", "mcp:docs"],
+	"deny": ["bash:rm *"]
+}
+```
+
+Aturan berupa nama tool (`write`, `edit`, `merge`) atau pola `bash:...`, `mcp:...`, `lsp:...` dengan wildcard `*` dan `?`. Deny selalu menang, termasuk atas `full-auto`. Mode `plan` menolak semua perubahan, `ask` meminta persetujuan (bawaan), `auto-edit` mengizinkan write dan edit, dan `full-auto` mengizinkan semuanya kecuali yang di-deny. Atur mode per sesi lewat `/mode`, flag `--mode`, atau `RUPTURE_MODE` — ini juga cara memberi izin pada mode headless `--print`. Tombol A pada dialog persetujuan menyimpan aturan allow ke file proyek, dan `/permissions` menampilkan serta mengubah aturan.
+
+Setiap giliran menyimpan checkpoint berupa snapshot Git di `.git/rupture` tanpa menyentuh index atau branch. `/undo` memulihkan workspace ke checkpoint terakhir setelah konfirmasi. `/rewind [n]` mencabangkan percakapan pada giliran n dan memulihkan file dari checkpoint pasangannya; tanpa repositori Git hanya percakapan yang dicabangkan.
 
 ## Cara kerja dan izin
 

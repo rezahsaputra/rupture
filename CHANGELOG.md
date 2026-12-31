@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- Permission rules in `~/.rupture/settings.json` and `.rupture/settings.json`: allow/deny with glob patterns (`bash:bun test *`), deny always wins.
+- Session modes `plan`, `ask`, `auto-edit`, `full-auto` via `/mode`, `--mode`, or `RUPTURE_MODE`.
+- Always-allow (`A`) on the approval overlay, persisted to the project settings file; `/permissions` lists and edits rules.
+- Workspace checkpoints per turn as Git tree snapshots; `/undo` restores the last checkpoint.
+- `/rewind [n]` forks the conversation at turn n and restores the matching checkpoint.
+- `@file` mentions attach file contents to the prompt.
+- Colored diffs in the approval overlay and the diff panel.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
@@ -30,4 +42,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resume skips empty sessions.
 - Input truncation is made visible.
 
+[0.2.0]: https://github.com/rezahsaputra/rupture/releases/tag/v0.2.0
 [0.1.0]: https://github.com/rezahsaputra/rupture/releases/tag/v0.1.0

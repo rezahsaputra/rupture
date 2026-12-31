@@ -17,6 +17,7 @@ const SESSION_ID =
 const MAX_INSTRUCTIONS = 48_000;
 const EMPTY_PRUNE_MS = 86_400_000;
 const TITLE_LENGTH = 60;
+const TURN_LENGTH = 80;
 const tokenPatterns: RegExp[] = [
 	/\bBearer\s+[A-Za-z0-9._~+/-]{8,}={0,2}\b/gi,
 	/\b(?:sk-(?:live|test|proj)-|sk_live_|sk_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9_./+=-]{8,}\b/g,
@@ -86,6 +87,25 @@ function environmentSecrets(): string[] {
 		.sort((a, b) => b.length - a.length);
 }
 
+/** The text of a user-message event in either stored shape — top-level
+ * `{role:"user",text}` or `{type:"user",message:{role:"user",text}}`. */
+function userText(event: any): string | undefined {
+	for (const message of [event, event?.message]) {
+		if (
+			message &&
+			typeof message === "object" &&
+			message.role === "user" &&
+			typeof message.text === "string"
+		)
+			return message.text;
+	}
+	return undefined;
+}
+
+function firstLine(text: string, max: number): string {
+	return (text.split(/\r?\n/, 1)[0] ?? "").trim().slice(0, max).trim();
+}
+
 function firstUserLine(raw: string): string | undefined {
 	for (const line of raw.split("\n")) {
 		if (!line) continue;
@@ -95,20 +115,9 @@ function firstUserLine(raw: string): string | undefined {
 		} catch {
 			continue;
 		}
-		for (const message of [event, event?.message]) {
-			if (
-				!message ||
-				typeof message !== "object" ||
-				message.role !== "user" ||
-				typeof message.text !== "string"
-			)
-				continue;
-			const first = (message.text.split(/\r?\n/, 1)[0] ?? "")
-				.trim()
-				.slice(0, TITLE_LENGTH)
-				.trim();
-			return first || "(untitled)";
-		}
+		const text = userText(event);
+		if (text === undefined) continue;
+		return firstLine(text, TITLE_LENGTH) || "(untitled)";
 	}
 	return undefined;
 }
@@ -261,14 +270,62 @@ export class Sessions {
 	}
 
 	branch(id: string): string {
+		return this.fork(id);
+	}
+
+	/** The session's user messages in order: `turn` is the 1-based ordinal
+	 * among user messages, `text` the message's first line trimmed to 80
+	 * chars. Both stored user-event shapes count. Non-existent or unreadable
+	 * sessions yield []. */
+	userTurns(id: string): { turn: number; text: string }[] {
+		let events: any[];
+		try {
+			events = this.load(id);
+		} catch {
+			return [];
+		}
+		const turns: { turn: number; text: string }[] = [];
+		for (const event of events) {
+			const text = userText(event);
+			if (text === undefined) continue;
+			turns.push({ turn: turns.length + 1, text: firstLine(text, TURN_LENGTH) });
+		}
+		return turns;
+	}
+
+	/** Copy a session into a fresh one, cut after turn `uptoTurn`'s full
+	 * exchange: events up to but not including the (uptoTurn+1)-th user
+	 * message (to EOF when it was the last turn), so a resumed fork never
+	 * lands on an unanswered prompt. No `uptoTurn` copies the whole
+	 * conversation. Returns the new session id. */
+	fork(id: string, uptoTurn?: number): string {
 		const events = this.load(id);
-		const branchId = this.create();
-		const content = events.map((event) => JSON.stringify(event)).join("\n");
+		let kept = events;
+		if (uptoTurn !== undefined) {
+			if (!Number.isInteger(uptoTurn) || uptoTurn < 1)
+				throw new Error(`Invalid turn: ${uptoTurn}`);
+			let seen = 0;
+			let cut = events.length;
+			for (let i = 0; i < events.length; i++) {
+				if (userText(events[i]) === undefined) continue;
+				if (++seen === uptoTurn + 1) {
+					cut = i;
+					break;
+				}
+			}
+			if (seen < uptoTurn)
+				throw new Error(
+					`Invalid turn: ${uptoTurn} (session has ${seen} user turns)`,
+				);
+			kept = events.slice(0, cut);
+		}
+		const forkId = this.create();
+		const content = kept.map((event) => JSON.stringify(event)).join("\n");
 		if (content)
-			writeFileSync(this.sessionPath(branchId), `${content}\n`, {
+			writeFileSync(this.sessionPath(forkId), `${content}\n`, {
 				mode: 0o600,
 			});
-		return branchId;
+		return forkId;
 	}
 
 	exportTo(id: string): string {

@@ -14,6 +14,7 @@ describe("Integrations", () => {
 		const root = await mkdtemp(join(tmpdir(), "rupture-mcp-"));
 		const fixture = join(import.meta.dir, "fixtures", "mcp-server.ts");
 		let approvals = 0;
+		const actions: (string | undefined)[] = [];
 		const integrations = new Integrations(
 			root,
 			{
@@ -25,8 +26,9 @@ describe("Integrations", () => {
 					},
 				},
 			},
-			async () => {
+			async (_q, action) => {
 				approvals++;
+				actions.push(action);
 				return true;
 			},
 		);
@@ -36,6 +38,7 @@ describe("Integrations", () => {
 				new AbortController().signal,
 			);
 			expect(approvals).toBe(1);
+			expect(actions).toEqual(["mcp:fixture"]);
 			expect(tools).toContain("echo");
 			expect(
 				await integrations.mcp(
@@ -178,6 +181,7 @@ describe("Integrations", () => {
 		const root = await mkdtemp(join(tmpdir(), "rupture-diagnostics-"));
 		await writeFile(join(root, "a.ts"), "const value = 1;\n");
 		const fixture = join(import.meta.dir, "fixtures", "diagnostic-lsp.ts");
+		const actions: (string | undefined)[] = [];
 		const integrations = new Integrations(
 			root,
 			{
@@ -185,7 +189,10 @@ describe("Integrations", () => {
 					fixture: { command: "bun", args: [fixture], extensions: [".ts"] },
 				},
 			},
-			async () => true,
+			async (_q, action) => {
+				actions.push(action);
+				return true;
+			},
 		);
 		const start = Date.now();
 		try {
@@ -194,6 +201,7 @@ describe("Integrations", () => {
 				new AbortController().signal,
 			);
 			expect(result).toContain("fixture diagnostic");
+			expect(actions).toEqual(["lsp:fixture"]);
 			expect(Date.now() - start).toBeGreaterThanOrEqual(50);
 		} finally {
 			await integrations.close();

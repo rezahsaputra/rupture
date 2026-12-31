@@ -14,6 +14,17 @@ test("--version prints the version without a device or binary", () => {
 	expect(result.stdout).toMatch(/^rupture \d+\.\d+\.\d+\S* · Bun /);
 }, 15000);
 
+test("invalid --mode exits with usage before any engine setup", () => {
+	const result = spawnSync(
+		process.execPath,
+		[join(import.meta.dir, "../src/main.ts"), "--mode", "yolo", "--print", "hi"],
+		{ encoding: "utf8", timeout: 12000 },
+	);
+	expect(result.status).not.toBe(0);
+	expect(result.stderr).toContain("--mode must be one of");
+	expect(result.stderr).toContain("plan, ask, auto-edit, full-auto");
+}, 15000);
+
 test("headless CLI and doctor work offline", () => {
 	const root = mkdtempSync(join(tmpdir(), "rupture-cli-"));
 	try {

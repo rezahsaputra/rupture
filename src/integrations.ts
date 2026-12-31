@@ -90,7 +90,10 @@ export class Integrations {
 	private readonly rootPromise: Promise<string>;
 	private readonly mcpConfig: NonNullable<Config["mcp"]>;
 	private readonly lspConfig: NonNullable<Config["lsp"]>;
-	private readonly approve: (question: string) => Promise<boolean>;
+	private readonly approve: (
+		question: string,
+		action?: string,
+	) => Promise<boolean>;
 	private readonly clients = new Map<string, Client>();
 	private readonly approved = new Set<string>();
 	private readonly lspSessions = new Map<string, LspSession>();
@@ -100,7 +103,7 @@ export class Integrations {
 	constructor(
 		root: string,
 		config: Config,
-		approve: (question: string) => Promise<boolean>,
+		approve: (question: string, action?: string) => Promise<boolean>,
 	) {
 		this.rootPromise = realpath(resolve(root));
 		this.mcpConfig = config.mcp ?? {};
@@ -119,6 +122,7 @@ export class Integrations {
 			throw new Error(`MCP server ${args.server} needs command or url`);
 		await this.ensureApproval(
 			`MCP server “${args.server}” (${cfg.url ?? [cfg.command, ...(cfg.args ?? [])].join(" ")})`,
+			`mcp:${args.server}`,
 		);
 		let client = this.clients.get(args.server);
 		if (!client) client = await this.connectMcp(args.server, cfg, signal);
@@ -177,11 +181,12 @@ export class Integrations {
 		if (c) await c.close().catch(() => {});
 	}
 
-	private async ensureApproval(label: string): Promise<void> {
+	private async ensureApproval(label: string, action: string): Promise<void> {
 		if (this.approved.has(label)) return;
 		if (
 			!(await this.approve(
 				`Allow this workspace to start or connect to ${label}?`,
+				action,
 			))
 		)
 			throw new Error(`Activation declined for ${label}`);
@@ -246,6 +251,7 @@ export class Integrations {
 		const [name, cfg] = entry;
 		await this.ensureApproval(
 			`language server “${name}” (${cfg.command} ${cfg.args.join(" ")})`,
+			`lsp:${name}`,
 		);
 		const session = await this.session(name, cfg, signal);
 		const uri = pathToUri(path);

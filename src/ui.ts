@@ -3,10 +3,14 @@ import {
 	MarkdownRenderable,
 	RGBA,
 	ScrollBoxRenderable,
+	StyledText,
 	SyntaxStyle,
 	TextRenderable,
 	TextareaRenderable,
+	bold,
 	createCliRenderer,
+	dim,
+	fg,
 } from "@opentui/core";
 
 export interface UI {
@@ -17,7 +21,11 @@ export interface UI {
 	agents(lines: string[]): void;
 	diff(text: string): void;
 	metrics?(model: string, tokens: number, cost: number, session: string): void;
-	ask(question: string, confirm: boolean): Promise<string>;
+	ask(
+		question: string,
+		confirm: boolean,
+		extra?: readonly string[],
+	): Promise<string>;
 	close(): void;
 }
 
@@ -40,6 +48,7 @@ const colors = {
 	muted: "#8c8790",
 	green: "#72c995",
 	blue: "#83b5f5",
+	cyan: "#6fc7cf",
 	yellow: "#e7bd67",
 };
 
@@ -59,6 +68,38 @@ function clean(value: string): string {
 
 function safeText(value: string, limit = logLimit): string {
 	return clean(value).slice(0, limit);
+}
+
+function isDiffLike(text: string): boolean {
+	if (text.startsWith("diff --git")) return true;
+	let adds = false;
+	let dels = false;
+	for (const line of text.split("\n")) {
+		if (line.startsWith("@@ ")) return true;
+		if (line.startsWith("+++ ")) adds = true;
+		else if (line.startsWith("--- ")) dels = true;
+		if (adds && dels) return true;
+	}
+	return false;
+}
+
+// Colorize sanitized unified-diff text; call only after clean()/safeText().
+function colorizeDiff(text: string): StyledText {
+	const chunks: StyledText["chunks"] = [];
+	const lines = text.split("\n");
+	lines.forEach((line, index) => {
+		const out = index < lines.length - 1 ? `${line}\n` : line;
+		if (/^(\+\+\+|---|diff )/.test(line)) chunks.push(bold(dim(out)));
+		else if (line.startsWith("@@")) chunks.push(dim(fg(colors.cyan)(out)));
+		else if (line.startsWith("+")) chunks.push(fg(colors.green)(out));
+		else if (line.startsWith("-")) chunks.push(fg(colors.red)(out));
+		else chunks.push(fg(colors.text)(out));
+	});
+	return new StyledText(chunks);
+}
+
+function diffAware(text: string): StyledText | string {
+	return isDiffLike(text) ? colorizeDiff(text) : text;
 }
 
 function label(
@@ -419,6 +460,7 @@ export async function startUI(
 	let currentAsk:
 		| {
 				confirm: boolean;
+				always: boolean;
 				resolve: (answer: string) => void;
 				question: string;
 				value: string;
@@ -539,6 +581,15 @@ export async function startUI(
 				!key.meta
 			) {
 				finishAsk("yes");
+			} else if (
+				currentAsk.confirm &&
+				currentAsk.always &&
+				name === "a" &&
+				!key.ctrl &&
+				!key.alt &&
+				!key.meta
+			) {
+				finishAsk("always");
 			} else if (
 				currentAsk.confirm &&
 				name === "n" &&
@@ -688,7 +739,8 @@ export async function startUI(
 			for (const node of agentNodes) agentBox.add(node);
 		},
 		diff(text: string) {
-			diffText.content = safeText(text, 20000) || "No diff available";
+			const body = safeText(text, 20000);
+			diffText.content = body ? diffAware(body) : "No diff available";
 		},
 		metrics(model: string, tokens: number, cost: number, session: string) {
 			const safeModel = safeText(model, 80);
@@ -703,24 +755,39 @@ export async function startUI(
 				: "—";
 			sessionText.content = `${safeSession || "Session"}\n${tokenCount} tokens\n${model.startsWith("chatgpt/") ? "ChatGPT plan" : formatCost(cost)}`;
 		},
-		ask(question: string, confirm: boolean): Promise<string> {
+		ask(
+			question: string,
+			confirm: boolean,
+			extra?: readonly string[],
+		): Promise<string> {
 			if (currentAsk) finishAsk(currentAsk.confirm ? "no" : "cancelled");
 			paletteOpen = false;
 			editor.blur();
 			const safeQuestion = safeText(question, question.length);
+			const always = confirm && extra?.includes("always") === true;
 			clearOverlayContent();
 			overlayTitle.content = confirm ? "APPROVAL REQUIRED" : "QUESTION";
 			const questionText = label(renderer, safeQuestion, colors.text);
+			if (isDiffLike(safeQuestion))
+				questionText.content = colorizeDiff(safeQuestion);
 			overlayNodes = [overlayTitle, questionText, overlayFooter];
 			overlayContent.add(overlayTitle);
 			overlayContent.add(questionText);
 			overlayFooter.content = confirm
-				? "Y approve  ·  N deny  ·  Esc dismiss"
+				? always
+					? "Y approve  ·  A always allow  ·  N deny  ·  Esc dismiss"
+					: "Y approve  ·  N deny  ·  Esc dismiss"
 				: "";
 			overlayContent.add(overlayFooter);
 			overlay.visible = true;
 			return new Promise((resolve) => {
-				currentAsk = { confirm, resolve, question: safeQuestion, value: "" };
+				currentAsk = {
+					confirm,
+					always,
+					resolve,
+					question: safeQuestion,
+					value: "",
+				};
 			});
 		},
 		close() {

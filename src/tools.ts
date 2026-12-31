@@ -51,7 +51,10 @@ export class Tools {
 			text: string,
 			args: Record<string, any>,
 		) => Promise<string>,
-		private readonly approve: (question: string) => Promise<boolean>,
+		private readonly approve: (
+			question: string,
+			action?: string,
+		) => Promise<boolean>,
 		private readonly changed: (path: string) => Promise<void>,
 	) {
 		this.rootPromise = fs.realpath(root).then((resolved) => {
@@ -205,7 +208,8 @@ export class Tools {
 			"proposed",
 		);
 		if (signal.aborted) throw new Error("Operation cancelled");
-		if (!(await this.approve(diff))) throw new Error("Write was not approved");
+		if (!(await this.approve(diff, "write")))
+			throw new Error("Write was not approved");
 		if (signal.aborted) throw new Error("Operation cancelled");
 		const current = await fs
 			.readFile(file, "utf8")
@@ -255,7 +259,8 @@ export class Tools {
 			"before",
 			"after",
 		);
-		if (!(await this.approve(diff))) throw new Error("Edit was not approved");
+		if (!(await this.approve(diff, "edit")))
+			throw new Error("Edit was not approved");
 		if (signal.aborted) throw new Error("Operation cancelled");
 		const current = await fs.readFile(file, "utf8");
 		if (current !== before)
@@ -575,7 +580,12 @@ export class Tools {
 		const seconds = posInt(args.timeout, "timeout") ?? MAX_TIME / 1000;
 		if (seconds > MAX_BASH_SECONDS)
 			throw new Error(`timeout must be at most ${MAX_BASH_SECONDS} seconds`);
-		if (!(await this.approve(`Run in workspace: ${args.command}`)))
+		if (
+			!(await this.approve(
+				`Run in workspace: ${args.command}`,
+				`bash:${args.command}`,
+			))
+		)
 			throw new Error("Command was not approved");
 		if (signal.aborted) throw new Error("Operation cancelled");
 		const shell = process.platform === "win32" ? "powershell.exe" : "/bin/bash";

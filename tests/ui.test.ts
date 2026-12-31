@@ -209,6 +209,87 @@ test("slash autocomplete hints matches and Tab completes a unique command", asyn
 	}
 });
 
+test("approval with extra ['always'] offers A and resolves 'always'", async () => {
+	const r = await createTestRenderer({ width: 100, height: 28 });
+	const ui = await startUI(
+		{ submit: () => {}, cancel() {}, exit() {}, models: [] },
+		r.renderer,
+	);
+	try {
+		const answer = ui.ask("Run the requested command?", true, ["always"]);
+		await r.renderOnce();
+		expect(r.captureCharFrame()).toContain("A always");
+		r.mockInput.pressKey("a");
+		expect(await answer).toBe("always");
+	} finally {
+		ui.close();
+		r.renderer.destroy();
+	}
+});
+
+test("approval without extra ignores A and still approves with Y", async () => {
+	const r = await createTestRenderer({ width: 100, height: 28 });
+	const ui = await startUI(
+		{ submit: () => {}, cancel() {}, exit() {}, models: [] },
+		r.renderer,
+	);
+	try {
+		const answer = ui.ask("Run the requested command?", true);
+		await r.renderOnce();
+		expect(r.captureCharFrame()).not.toContain("A always");
+		r.mockInput.pressKey("a");
+		await r.renderOnce();
+		expect(r.captureCharFrame()).toContain("APPROVAL REQUIRED");
+		r.mockInput.pressKey("y");
+		expect(await answer).toBe("yes");
+	} finally {
+		ui.close();
+		r.renderer.destroy();
+	}
+});
+
+test("diff-shaped bodies render colored add/remove lines with ANSI stripped", async () => {
+	const r = await createTestRenderer({ width: 140, height: 40 });
+	const ui = await startUI(
+		{ submit: () => {}, cancel() {}, exit() {}, models: [] },
+		r.renderer,
+	);
+	const spanFor = (needle: string) => {
+		const span = r
+			.captureSpans()
+			.lines.flatMap((line) => line.spans)
+			.find((item) => item.text.includes(needle));
+		if (!span) throw new Error(`no span containing ${needle}`);
+		return span;
+	};
+	try {
+		const answer = ui.ask(
+			"diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,2 +1,2 @@\n-removed line\n+added \u001b[31mline\n context",
+			true,
+		);
+		await r.renderOnce();
+		const frame = r.captureCharFrame();
+		expect(frame).toContain("+added line");
+		expect(frame).toContain("-removed line");
+		expect(frame).not.toContain("31m");
+		const added = spanFor("+added");
+		const removed = spanFor("-removed");
+		expect(added.fg.g).toBeGreaterThan(added.fg.r);
+		expect(removed.fg.r).toBeGreaterThan(removed.fg.g);
+		expect(added.fg.equals(removed.fg)).toBe(false);
+		r.mockInput.pressKey("n");
+		expect(await answer).toBe("no");
+		ui.diff("--- a/y.ts\n+++ b/y.ts\n@@ -1 +1 @@\n-oldrow\n+newrow");
+		await r.renderOnce();
+		const panelAdded = spanFor("+newrow");
+		expect(panelAdded.fg.g).toBeGreaterThan(panelAdded.fg.r);
+		expect(spanFor("-oldrow").fg.equals(panelAdded.fg)).toBe(false);
+	} finally {
+		ui.close();
+		r.renderer.destroy();
+	}
+});
+
 test("prompt recall and clearing on session change", async () => {
 	const r = await createTestRenderer({ width: 110, height: 30 });
 	const submitted: string[] = [];
